@@ -1,0 +1,56 @@
+# This file contains metadata for your plugin.
+#
+# description= 与 about= 两行由 tools/gen_metadata.py 从 toolbox.TOOLS 生成，
+# 不要手工改；要改文案请编辑 toolbox.py，然后运行
+#     python tools/gen_metadata.py
+# test/test_toolbox_metadata.py 会检查是否漂移。
+#
+# 多行值写法（QGIS 插件管理器用 configparser 读 metadata，不是 QSettings）：
+# 首行跟在 about= 后，其余行缩进 4 空格，会被拼成真换行；
+# 但**不能有空行**（旧版 configparser 会在空行处截断），写 \n 字面也不会换行。
+
+[general]
+name=水环工具箱
+qgisMinimumVersion=4.0
+qgisMaximumVersion=4.99
+description=水环工具箱（Water & Environment Toolbox）：面向水文、水资源与环境分析的 QGIS 处理工具集。当前含 1 个工具——地形转栅格 / Topo to Raster（点+等高线→连续 DEM，ANUDEM 内核）。
+about=水环工具箱（Water & Environment Toolbox）｜面向水文、水资源与环境分析的 QGIS 处理工具集。
+    全部工具集中在「处理工具箱 → 水环工具箱」下，统一参数风格、运行日志与中文帮助。
+    本版工具 1 个：
+    1. 地形转栅格 / Topo to Raster —— 点+等高线→连续 DEM，ANUDEM 内核
+    · 中文：由高程点（可选等高线、边界多边形）生成连续 DEM。内核与 ArcGIS「地形转栅格」（ANUDEM）一致：数据保真 + 薄板曲率惩罚，规则格网有限差分、稀疏求解；λ 与像元自动标定，点稀疏区与边界外侧自动外推，可填浅洼。
+    · EN: Builds a continuous DEM from spot heights, optionally with contour lines and a boundary polygon. Same variational kernel as ArcGIS Topo to Raster (ANUDEM): data fidelity plus a thin-plate curvature penalty, finite differences on a regular grid, sparse solver. Lambda and cell size are calibrated automatically; sparse areas and zones outside the boundary are extrapolated; shallow sinks can be filled.
+    · 已知差异：未实现 drainage enforcement（河流线约束、伪洼地消除），输入仅支持点、等高线、边界三类；需要水文一致性请选「全部填平」或另跑填洼。
+    · Known limits: No drainage enforcement (stream-line constraints / sink removal); inputs limited to points, contours and a boundary.
+    · 算法 ID：topo_tools:topo_to_raster
+    版本 0.7.0 ｜ 作者 张浩然 ｜ GPL-2.0
+version=0.7.0
+author=张浩然
+email=120571814@qq.com
+
+tracker=https://github.com/zhorsex/water_env_toolbox/issues
+repository=https://github.com/zhorsex/water_env_toolbox
+license=GNU GPL v2
+# End of mandatory metadata
+
+# Recommended items:
+
+hasProcessingProvider=yes
+changelog=0.7.0 插件更名为「水环工具箱」，由单一工具改为工具箱形态：新增工具注册表 toolbox.py 与文档生成脚本，工具清单在 metadata / README / help 三处自动同步；provider 显示名与 longName 改为中英双语。算法 ID（topo_tools:topo_to_raster）、12 个参数键与枚举顺序均未变动，0.6.0 建立的模型可直接复用。
+        0.6.0 去掉默认的 0.02 膜项并重标定 λ（同一数据对真值 RMSE 9.6→7.0 m、bias −2.5→−0.1 m）；分块阈值 15 万→8 万并按可用内存向下自适应；等高线权重改为按长度归一（与加密步长无关）；自动像元改为按面积取（约 1 万像元）。
+        0.5.0 新增分块求解：超过阈值时先解粗层再逐块细化，整体不收敛时自动回退。
+
+# Tags are comma separated with spaces allowed
+tags=dem, topographic, interpolation, terrain, hydrology, toolbox
+
+homepage=
+category=Raster
+icon=icon.png
+# experimental flag
+experimental=False
+
+# deprecated flag (applies to the whole plugin, not just a single version)
+deprecated=False
+
+# If the plugin can run on QGIS Server.
+server=False

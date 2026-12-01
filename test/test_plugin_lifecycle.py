@@ -1,0 +1,36 @@
+# coding=utf-8
+"""Lifecycle tests for processing provider: initGui -> unload."""
+
+import pytest
+from qgis.core import QgsApplication
+
+# Imported under a neutral name: pytest would try to collect the class as a
+# test class if the plugin's class name starts with "Test"
+from water_env_toolbox.water_env_toolbox import (
+    WaterEnvToolboxPlugin as Plugin,
+)
+
+PROVIDER_ID = "topo_tools"
+
+
+@pytest.fixture
+def plugin(qgis_app):
+    plugin = Plugin()
+    plugin.initGui()
+    yield plugin
+    # Unload even if the test failed, so the provider doesn't leak into
+    # the next test
+    plugin.unload()
+
+
+def test_init_gui_registers_provider(plugin):
+    """initGui registers the processing provider."""
+    registry = QgsApplication.processingRegistry()
+    assert registry.providerById(PROVIDER_ID) is not None
+
+
+def test_unload_removes_provider(plugin):
+    """unload removes the provider from the processing registry."""
+    plugin.unload()
+    registry = QgsApplication.processingRegistry()
+    assert registry.providerById(PROVIDER_ID) is None
