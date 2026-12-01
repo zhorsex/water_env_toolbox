@@ -45,10 +45,16 @@ def _version() -> str:
     return m.group(1).strip() if m else ''
 
 
-def _replace_key(text: str, key: str, value: str) -> str:
-    """把 key= 及其续行整体换成 value（value 可含换行，续行自动缩进）。"""
-    lines = value.split('\n')
-    block = [f'{key}={lines[0]}'] + [INDENT + ln for ln in lines[1:]]
+def _replace_key(text: str, key: str, value: str | None) -> str:
+    """把 key= 及其续行整体换成 value；value 为 None 时整行删掉。
+
+    value 可含换行，续行自动缩进 4 空格。
+    """
+    if value is None:
+        block: list[str] = []
+    else:
+        lines = value.split('\n')
+        block = [f'{key}={lines[0]}'] + [INDENT + ln for ln in lines[1:]]
 
     src = text.split('\n')
     out: list[str] = []
@@ -75,7 +81,10 @@ def render_metadata(text: str) -> str:
     text = _replace_key(text, 'description', toolbox.description_text())
     text = _replace_key(text, 'about', toolbox.about_text(_version()))
     for key in ('tracker', 'repository', 'homepage'):
-        text = _replace_key(text, key, getattr(toolbox, key.upper()))
+        val = getattr(toolbox, key.upper())
+        # 空的外链不能写成 "homepage="——插件库会报
+        # "Please provide valid url link for ... homepage"；直接不写这一行
+        text = _replace_key(text, key, val or None)
     text = _replace_key(text, 'category', toolbox.CATEGORY)
     return text
 

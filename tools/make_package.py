@@ -45,6 +45,8 @@ def iter_files():
             continue
         if rel.name in EXCLUDE_FILES or rel.suffix == '.pyc':
             continue
+        if rel.name.startswith('.'):          # .gitignore / .gitattributes 之类
+            continue
         yield p, rel
 
 

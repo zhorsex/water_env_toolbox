@@ -52,7 +52,7 @@ CATEGORY = 'Raster'      # plugins.qgis.org 只认 Raster/Vector/Database/Mesh/W
 # 换成自己的仓库后跑一次 python tools/gen_metadata.py 即可同步。
 REPOSITORY = 'https://github.com/zhorsex/water_env_toolbox'
 TRACKER = 'https://github.com/zhorsex/water_env_toolbox/issues'
-HOMEPAGE = ''            # 留空：有 repository 就够了，少一个要维护的链接
+HOMEPAGE = REPOSITORY    # plugins.qgis.org 不允许 homepage 为空，指向仓库即可
 
 
 # ---------------------------------------------------------------------------

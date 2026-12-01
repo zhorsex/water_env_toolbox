@@ -43,7 +43,7 @@ changelog=0.7.0 插件更名为「水环工具箱」，由单一工具改为工�
 # Tags are comma separated with spaces allowed
 tags=dem, topographic, interpolation, terrain, hydrology, toolbox
 
-homepage=
+homepage=https://github.com/zhorsex/water_env_toolbox
 category=Raster
 icon=icon.png
 # experimental flag
