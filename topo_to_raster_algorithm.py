@@ -431,8 +431,9 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                             f'使等高线出现密集小圈，建议先清理重复点再运行。',
                             fatalError=False)
                 report(f'近距点对 {len(pairs)} 组，其中高差 >10 m 的 {n_conflict} 组。')
-        except Exception:
-            pass
+        except Exception as exc:
+            # 纯诊断步骤，失败不影响求解；但要说明跳过原因，不能静默吞掉
+            report(f'近距点检查跳过（{type(exc).__name__}: {exc}）。')
 
         # 中格网性能预警：接近分块阈值时会走迭代法，未装 pyamg 时慢一些
         if not use_tile and g.n > 60_000:
@@ -695,10 +696,11 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                 except Exception:
                     written = False
             if written:
-                try:
-                    srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-                except Exception:
-                    pass
+                # GDAL 3+ 才有这个方法；老版本没有就直接跳过，
+                # 用 getattr 判断比 try/except 更直白
+                set_axis = getattr(srs, 'SetAxisMappingStrategy', None)
+                if set_axis is not None:
+                    set_axis(osr.OAMS_TRADITIONAL_GIS_ORDER)
                 ds.SetProjection(srs.ExportToWkt())
             else:
                 report('警告：无法解析输入图层的坐标系，输出栅格将不带投影信息，'

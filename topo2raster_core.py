@@ -467,10 +467,11 @@ def _solve_linear(H, rhs, x0=None, tol: float = 1e-8, maxiter: int = 2000,
             if callback is not None:
                 callback(1, 1)
             return z
-        except Exception:
+        except Exception as exc:
             # 多为内存不足（SuperLU 填充申请不到内存，有时抛 MemoryError，
-            # 有时只抛 RuntimeError）。转迭代法重试。
-            pass
+            # 有时只抛 RuntimeError）。记下原因，转迭代法重试。
+            if info is not None:
+                info["direct_solver_error"] = f"{type(exc).__name__}: {exc}"
 
     state = {"it": 0, "cancel": False}
 
@@ -512,7 +513,11 @@ def _solve_linear(H, rhs, x0=None, tol: float = 1e-8, maxiter: int = 2000,
             try:
                 ilu = spilu(H.tocsc(), drop_tol=dtl, fill_factor=ff)
                 M2 = LinearOperator(H.shape, matvec=ilu.solve)
-            except Exception:
+            except Exception as exc:
+                # 这组填充参数下 ILU 分解失败（矩阵病态或内存不足），
+                # 换下一组参数；原因记进 info 供日志排查。
+                if info is not None:
+                    info["ilu_error"] = f"drop_tol={dtl:g}: {type(exc).__name__}: {exc}"
                 continue
             yy, flag = cg(H, rhs, x0=x_start, rtol=tol, maxiter=iters,
                           M=M2, callback=cb)

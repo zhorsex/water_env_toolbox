@@ -192,7 +192,16 @@ python test/test_toolbox_metadata.py  # 文案与 toolbox.TOOLS 是否一致
 python tools/gen_metadata.py            # 先同步文案与外链
 python tools/make_package.py            # 产出 dist/water_env_toolbox-<版本>.zip
 python tools/check_metadata.py dist/water_env_toolbox-<版本>.zip
+bandit -r . -x ./test,./tools,./dist    # 插件库的安全扫描就是它
+detect-secrets scan --no-verify --exclude-files '^(test|tools|dist)/' .
 ```
+
+插件库的扫描分两档：Bandit 与 detect-secrets 命中 **CRITICAL 直接拦截**
+（状态变 Blocked，当前版本无法审核、无法下载），Flake8 和文件检查只给提示。
+被拦后不能解封，只能修完**升版本号**重新上传。
+
+`try/except: pass`（Bandit B110/B112）也会被判为 critical——不要用静默吞异常，
+至少把原因记进日志或 `info` 字典；确实无害的地方用 `getattr`/`hasattr` 判断代替。
 
 `check_metadata.py` 把服务器那几条笼统报错拆开检查：压缩包顶层目录、
 `__init__.py`/`metadata.txt` 位置、必填字段、**repository/tracker/homepage

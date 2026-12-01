@@ -5,3 +5,5 @@ black>=25.0
 isort>=5.13
 qgis-stubs>=1.0.0.dev2
 mypy>=2.4
+bandit>=1.7
+detect-secrets>=1.4
