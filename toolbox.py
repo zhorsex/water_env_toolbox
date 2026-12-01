@@ -150,7 +150,6 @@ def about_text(version: str = '') -> str:
     return '\n'.join(lines)
 
 
-
 def readme_index() -> str:
     """README / help 里的工具索引段（Markdown）。"""
     out = ['| 工具 | 说明 | 算法 ID |', '|---|---|---|']

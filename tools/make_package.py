@@ -47,6 +47,11 @@ def iter_files():
             continue
         if rel.name.startswith('.'):          # .gitignore / .gitattributes 之类
             continue
+        posix = rel.as_posix()
+        # help 只发布渲染好的 index.html；source/ 与构建脚本是文档构建期用的，
+        # 打进包里只会给插件库的 Flake8 报告添噪声
+        if posix.startswith('help/source/') or posix in ('help/make.py', 'help/Makefile'):
+            continue
         yield p, rel
 
 

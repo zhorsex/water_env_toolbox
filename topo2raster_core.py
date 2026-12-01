@@ -669,6 +669,7 @@ def should_tile(n: int, avail_mb: float | None = None) -> tuple[bool, float, str
     # 只往下调：8 万是"直接法又快又稳"的上限，内存宽裕也不放宽；
     # 内存吃紧时才提前分块（下限 TILE_TRIGGER_MIN，避免碎成太多小块）。
     thr = min(float(TILE_TRIGGER), max(float(TILE_TRIGGER_MIN), float(n_fit)))
+
     def _mb(v):
         return f'{v:.0f} MB' if v < 1024 else f'{v / 1024:.1f} GB'
 
@@ -922,7 +923,6 @@ def auto_lambda(bounds, cell: float, px, py, pz, margin: float = 100.0,
 
     path = []
     calls = {"k": 0}
-    total = 2 + iters
     tol_calls = iters + 2
 
     def resid(lam):
@@ -1127,6 +1127,7 @@ def _priority_flood(z2d: np.ndarray, mask: np.ndarray) -> np.ndarray:
                     zf[rr, cc] = v + 1e-3
                 heapq.heappush(heap, (zf[rr, cc], rr, cc))
     return zf
+
 
 # ----------------------------------------------------------------------------
 # 诊断量（给日志用，与 UI 无关）

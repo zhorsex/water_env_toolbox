@@ -7,3 +7,5 @@ qgis-stubs>=1.0.0.dev2
 mypy>=2.4
 bandit>=1.7
 detect-secrets>=1.4
+flake8>=7.0
+flake8-qgis>=2.0

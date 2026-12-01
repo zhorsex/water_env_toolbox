@@ -194,7 +194,20 @@ python tools/make_package.py            # 产出 dist/water_env_toolbox-<版本>
 python tools/check_metadata.py dist/water_env_toolbox-<版本>.zip
 bandit -r . -x ./test,./tools,./dist    # 插件库的安全扫描就是它
 detect-secrets scan --no-verify --exclude-files '^(test|tools|dist)/' .
+flake8 . --exclude=test,tools,dist --max-line-length=100   # 含 flake8-qgis
 ```
+
+`flake8-qgis` 就是插件库报 "Enum error, add 'DataType' before 'Any'" 的那个检查器。
+QGIS 4 / Qt6 里枚举全部作用域化，必须写全路径：
+
+```python
+QgsProcessing.SourceType.TypeVectorPoint          # 不是 QgsProcessing.TypeVectorPoint
+QgsProcessingParameterField.DataType.Any          # 不是 QgsProcessingParameterField.Any
+QgsProcessingParameterNumber.Type.Double          # 不是 QgsProcessingParameterNumber.Double
+```
+
+它还会提示 `QGS201`（没检查 `addParameter` / `QgsGeometry.transform` 的返回值）
+和 `QGS202`。前者确实值得改——参数注册失败时工具箱里会静默少一个输入框。
 
 插件库的扫描分两档：Bandit 与 detect-secrets 命中 **CRITICAL 直接拦截**
 （状态变 Blocked，当前版本无法审核、无法下载），Flake8 和文件检查只给提示。

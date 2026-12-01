@@ -84,7 +84,10 @@ class WaterEnvToolboxPlugin:
         if registry is None:
             raise RuntimeError("Processing registry is not available")
         self.provider = WaterEnvToolboxProvider()
-        registry.addProvider(self.provider)
+        if not registry.addProvider(self.provider):
+            self.provider = None
+            raise RuntimeError(
+                '处理提供者注册失败：provider id 可能已被其他插件占用')
 
     def initGui(self) -> None:
         """Register the provider when the plugin is loaded.
@@ -102,6 +105,8 @@ class WaterEnvToolboxPlugin:
         """
         registry = QgsApplication.processingRegistry()
         if registry is not None and self.provider is not None:
-            registry.removeProvider(self.provider)
+            # QgsProcessingRegistry.removeProvider() 没有返回值，
+            # QGS202 在这里是误报
+            registry.removeProvider(self.provider)  # noqa: QGS202
             # removeProvider() deletes the C++ object; drop the stale wrapper
             self.provider = None

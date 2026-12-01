@@ -23,29 +23,23 @@ __author__ = '张浩然'
 __date__ = '2026-11-30'
 __copyright__ = '(C) 2026 by 张浩然'
 
-import os
 from pathlib import Path
 from typing import Any
 
 from qgis.core import (
-
-    QgsFeatureSink,
+    Qgis,
     QgsGeometry,
     QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingContext,
     QgsProcessingException,
     QgsProcessingFeedback,
-    QgsProcessingParameterDefinition,
     QgsProcessingParameterEnum,
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
     QgsProcessingParameterRasterDestination,
     QgsProcessingParameterVectorLayer,
-    QgsProcessingUtils,
-    QgsRasterFileWriter,
-    QgsRasterLayer,
 )
 from qgis.PyQt.QtCore import QCoreApplication, QUrl
 from qgis.PyQt.QtGui import QIcon
@@ -57,7 +51,7 @@ from . import topo2raster_core as core
 # 需要纯 numpy 的栅格写出（避免依赖 GDAL python 绑定的版本差异），
 # 这里通过 QGIS 自带的 GDAL 数据源写入
 try:
-    from osgeo import gdal, ogr, osr
+    from osgeo import gdal, osr
     HAS_GDAL = True
 except ImportError:  # QGIS 4.x 内部仍提供 osgeo
     HAS_GDAL = False
@@ -91,48 +85,59 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
     # 手工指定像元的硬上限，超出会自动放粗而不是报错
     HARD_MAX_NODES = 2_000_000
 
+    def _add(self, param) -> None:
+        """注册参数并检查返回值。
+
+        QGIS 3 起 addParameter() 返回 bool（id 重复会返回 False），Qt6 下
+        flake8-qgis 的 QGS201 也会提示检查它——静默失败会让工具箱里少一个
+        输入框，很难查，所以这里直接抛出。
+        """
+        if not self.addParameter(param):
+            raise QgsProcessingException(
+                f'参数注册失败：{param.name()}（id 可能重复）')
+
     def initAlgorithm(
         self, configuration: dict[str | None, Any] | None = None
     ) -> None:
-        self.addParameter(
+        self._add(
             QgsProcessingParameterFeatureSource(
                 self.POINTS, self.tr('高程点图层'),
-                [QgsProcessing.TypeVectorPoint]))
+                [QgsProcessing.SourceType.TypeVectorPoint]))
 
         elev_param = QgsProcessingParameterField(
             self.ELEV_FIELD, self.tr('高程字段'),
             parentLayerParameterName=self.POINTS,
             # 不限制 Numeric：文本型字段（如 "1245.855000000000018"）也能正确解析，
             # 限制成 Numeric 反而会让这类字段在下拉框里根本选不到。
-            type=QgsProcessingParameterField.Any)
+            type=QgsProcessingParameterField.DataType.Any)
         elev_param.setHelp(self.tr(
             '数值或文本字段均可。文本里的千分位、逗号小数点也能识别；'
             '无法解析为数字的要素会被跳过并在日志里报告条数。'))
-        self.addParameter(elev_param)
+        self._add(elev_param)
 
         contour = QgsProcessingParameterFeatureSource(
             self.CONTOURS, self.tr('等高线图层（可选）'),
-            [QgsProcessing.TypeVectorLine], optional=True)
+            [QgsProcessing.SourceType.TypeVectorLine], optional=True)
         contour.setHelp(self.tr(
             '沿线加密采样为带权约束。默认权重低于高程点，因为等高线的'
             '垂直精度通常低于实测高程点。'))
-        self.addParameter(contour)
+        self._add(contour)
 
-        self.addParameter(
+        self._add(
             QgsProcessingParameterField(
                 self.CONTOUR_FIELD, self.tr('等高线高程字段'),
                 parentLayerParameterName=self.CONTOURS,
-                type=QgsProcessingParameterField.Any,
+                type=QgsProcessingParameterField.DataType.Any,
                 optional=True))
 
-        self.addParameter(
+        self._add(
             QgsProcessingParameterVectorLayer(
                 self.BOUNDARY, self.tr('边界多边形（可选）'),
-                [QgsProcessing.TypeVectorPolygon], optional=True))
+                [QgsProcessing.SourceType.TypeVectorPolygon], optional=True))
 
         cell = QgsProcessingParameterNumber(
             self.CELL, self.tr('输出像元大小（0 = 自动）'),
-            type=QgsProcessingParameterNumber.Double,
+            type=QgsProcessingParameterNumber.Type.Double,
             defaultValue=0.0, minValue=0.0)
         cell.setHelp(self.tr(
             '0 表示自动：按「区域面积 / 1 万像元」定一个像元（100 km² → 100 m），'
@@ -140,47 +145,47 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             '这样出图规模稳定在 1 万像元上下，不会出现一格格的大方块。\n'
             '填正数则按给定值；超过 200 万节点会自动放粗并提示。'
             '超过分块阈值（默认 8 万节点）时自动改用分块求解。'))
-        self.addParameter(cell)
+        self._add(cell)
 
         lam = QgsProcessingParameterNumber(
             self.LAM, self.tr('粗糙度惩罚 λ（0 = 自动标定）'),
-            type=QgsProcessingParameterNumber.Double,
+            type=QgsProcessingParameterNumber.Type.Double,
             defaultValue=0.0, minValue=0.0)
         lam.setHelp(self.tr(
             '默认 0：运行前先在抽稀格网上试算一组 λ，取「点位残差 ≈ 点距尺度'
             '地形起伏的 10%」的那个值，再据此生成栅格。\n'
             '大于 0 时按你给的值，不再标定；数值越大越平滑'
             '（λ 已按像元大小归一化，同一数值在不同像元下等效）。'))
-        self.addParameter(lam)
+        self._add(lam)
 
-        self.addParameter(
+        self._add(
             QgsProcessingParameterNumber(
                 self.MARGIN, self.tr('边界外扩（地图单位）'),
-                type=QgsProcessingParameterNumber.Double,
+                type=QgsProcessingParameterNumber.Type.Double,
                 defaultValue=100.0, minValue=0.0))
 
-        self.addParameter(
+        self._add(
             QgsProcessingParameterEnum(
                 self.SINK_MODE, self.tr('洼地处理'),
                 self.SINK_MODES, defaultValue=1))
 
         shallow = QgsProcessingParameterNumber(
             self.SHALLOW_DEPTH, self.tr('浅洼阈值'),
-            type=QgsProcessingParameterNumber.Double,
+            type=QgsProcessingParameterNumber.Type.Double,
             defaultValue=0.6, minValue=0.0)
         shallow.setHelp(self.tr('“仅填浅洼”模式下要填充的最大洼地深度。'))
-        self.addParameter(shallow)
+        self._add(shallow)
 
         cw = QgsProcessingParameterNumber(
             self.CONTOUR_WEIGHT, self.tr('等高线权重'),
-            type=QgsProcessingParameterNumber.Double,
+            type=QgsProcessingParameterNumber.Type.Double,
             defaultValue=0.5, minValue=0.01, maxValue=1.0)
         cw.setHelp(self.tr(
             '等高线约束相对高程点的权重（ArcGIS Vertical standard error'
             ' 的倒数关系）。'))
-        self.addParameter(cw)
+        self._add(cw)
 
-        self.addParameter(
+        self._add(
             QgsProcessingParameterRasterDestination(
                 self.OUTPUT, self.tr('输出 DEM')))
 
@@ -222,7 +227,9 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                 n_bad += 1
                 continue
             # 高程全程用 float64，不做任何取整
-            px.append(pt.x()); py.append(pt.y()); pz.append(zv)
+            px.append(pt.x())
+            py.append(pt.y())
+            pz.append(zv)
         if not px:
             raise QgsProcessingException(
                 f'图层里没有可用的高程值（字段 {elev_field} 为空或无法解析为数值）。')
@@ -256,8 +263,8 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                     continue
                 if ct is not None:
                     geom = QgsGeometry(geom)
-                    geom.transform(ct)
-                    if geom.isEmpty():
+                    res = geom.transform(ct)
+                    if res != Qgis.GeometryOperationResult.Success or geom.isEmpty():
                         continue
                 # asPolyline() 返回的是“一条线的点列”，不是“多条线”，
                 # 必须自己包一层，否则会把点当成线来遍历。
@@ -284,8 +291,8 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                     continue
                 if bt is not None:
                     g = QgsGeometry(g)
-                    g.transform(bt)
-                    if g.isEmpty():
+                    res = g.transform(bt)
+                    if res != Qgis.GeometryOperationResult.Success or g.isEmpty():
                         continue
                 boundary_geom = g if boundary_geom is None else boundary_geom.combine(g)
 
@@ -373,8 +380,8 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                        f'{auto_info["relief"]:.1f} m，'
                        f'目标点位残差 {auto_info["target"]:.2f} m'
                        f'（起伏的 {core.AUTO_TARGET_RATIO:.0%}）。')
-                trials = '  '.join(f'{l:.3g}:{r:.2f}'
-                                   for l, r in sorted(auto_info['path']))
+                trials = '  '.join(f'{lam_i:.3g}:{res_i:.2f}'
+                                   for lam_i, res_i in sorted(auto_info['path']))
                 report(f'  试算结果（λ:残差m）{trials}')
                 report(f'  选定 λ = {lam:.0f}'
                        f'（标定格网 {auto_info["cell_cal"]:g} m / '
