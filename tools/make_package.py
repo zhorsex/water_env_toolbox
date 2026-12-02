@@ -21,7 +21,11 @@ ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / 'dist'
 NAME = ROOT.name
 
-EXCLUDE_DIRS = {'dist', 'test', 'tools', '__pycache__', '.git', '.idea'}
+EXCLUDE_DIRS = {
+    'dist', 'test', 'tools', '__pycache__', '.git', '.idea',
+    # 本地跑 lint / pytest 留下的缓存，绝不能进发布包
+    '.ruff_cache', '.pytest_cache', '.mypy_cache',
+}
 EXCLUDE_FILES = {
     'Makefile', 'pb_tool.cfg', 'pyproject.toml', 'mypy.ini',
     'requirements-dev.txt', '.pre-commit-config.yaml', '.gitattributes',
@@ -50,7 +54,8 @@ def iter_files():
         posix = rel.as_posix()
         # help 只发布渲染好的 index.html；source/ 与构建脚本是文档构建期用的，
         # 打进包里只会给插件库的 Flake8 报告添噪声
-        if posix.startswith('help/source/') or posix in ('help/make.py', 'help/Makefile'):
+        if (posix.startswith('help/source/')
+                or posix in ('help/make.py', 'help/Makefile')):
             continue
         yield p, rel
 

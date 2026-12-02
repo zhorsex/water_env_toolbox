@@ -21,7 +21,9 @@ def test_metadata_has_required_fields():
     file_path = Path(__file__).parent.parent / "metadata.txt"
     parser = configparser.ConfigParser()
     parser.optionxform = str
-    parser.read(file_path)
+    # QGIS 的 findPlugins() 按 UTF-8 读 metadata.txt；不指定编码时在中文 Windows
+    # 上会按 GBK 解码，纯属侥幸才能通过
+    parser.read(file_path, encoding="utf-8")
     assert parser.has_section("general"), (
         f'Cannot find a section named "general" in {file_path}'
     )

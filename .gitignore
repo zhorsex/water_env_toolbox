@@ -4,3 +4,9 @@ dist/
 .idea/
 .vscode/
 *.zip
+# pytest-qgis 在当前目录写 QGIS 配置隔离目录
+.qgis-settings/
+# 本地 lint / 测试缓存
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/

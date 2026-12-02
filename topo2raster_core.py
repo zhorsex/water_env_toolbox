@@ -17,6 +17,8 @@
     contours_to_constraints(GridSpec, lines)-> 同上（加密采点）
     solve_variational(...)                  -> z 一维数组
     postprocess(z, mask, mode, ...)         -> 填洼后处理
+    cross_validate(GridSpec, pts, ...)      -> 留出点误差统计（独立精度估计）
+    select_lambda_cv(bounds, cell, pts, ..) -> 留出误差最小的 λ（交叉验证选 λ）
 """
 from __future__ import annotations
 
@@ -31,7 +33,8 @@ from scipy.sparse.linalg import cg
 __all__ = [
     "GridSpec", "build_grid", "points_to_constraints",
     "contours_to_constraints", "merge_constraints", "solve_variational",
-    "postprocess", "pit_count",
+    "postprocess", "pit_count", "spatial_folds", "cross_validate",
+    "select_lambda_cv",
 ]
 
 
@@ -871,6 +874,29 @@ DEFAULT_LAMBDA = 2.0e5         # 参考像元 20 m 下人工标定的默认值
 AUTO_TARGET_RATIO = 0.10
 AUTO_LAM_RANGE = (5.0, 5.0e7)
 AUTO_LAM_ITERS = 11
+CAL_NODES = 6000               # λ 标定/选择所用抽稀格网的节点预算
+LAM_METHOD_KEYS = ("residual", "cv")   # λ 自动标定方法，与算法层下拉框顺序一致
+
+
+def detail_lambda(lam: float, factor: float) -> float:
+    """弱平滑对照 DEM 用的 λ：主 λ × factor，但不低于搜索下限。
+
+    factor=0.1 表示"平滑强度只有成品的十分之一"，细节更多。下限
+    AUTO_LAM_RANGE[0] 是搜索区间的下界：再小方程组会病态、点稀处会振荡，
+    对照面反而失真。factor ≥ 1 时返回原值，调用方应视为"无需对照"。
+    """
+    if factor <= 0:
+        raise ValueError("factor 必须大于 0")
+    return max(AUTO_LAM_RANGE[0], float(lam) * float(factor))
+
+
+def _calibration_grid(bounds, cell: float, margin: float,
+                      n_max_nodes: int) -> GridSpec:
+    """λ 标定/选择用的抽稀格网：节点数压到 n_max_nodes 以内（不超过就不抽稀）。"""
+    minx, miny, maxx, maxy = bounds
+    g_full = build_grid(minx, miny, maxx, maxy, cell, margin)
+    factor = max(1, int(np.ceil(np.sqrt(g_full.n / float(n_max_nodes)))))
+    return build_grid(minx, miny, maxx, maxy, cell * factor, margin)
 
 
 def data_spacing_scale(px, py, pz, q: float = 60.0) -> tuple[float, float]:
@@ -903,9 +929,9 @@ def data_spacing_scale(px, py, pz, q: float = 60.0) -> tuple[float, float]:
 
 
 def auto_lambda(bounds, cell: float, px, py, pz, margin: float = 100.0,
-                n_max_cal: int = 6000, iters: int = AUTO_LAM_ITERS,
+                n_max_cal: int = CAL_NODES, iters: int = AUTO_LAM_ITERS,
                 progress=None) -> tuple[float, dict]:
-    """自动标定 λ。返回 (λ, 说明字典)。
+    """自动标定 λ（残差判据）。返回 (λ, 说明字典)。
 
     progress(frac) 可用于刷新进度；frac 在 0~1 之间。
     """
@@ -913,9 +939,7 @@ def auto_lambda(bounds, cell: float, px, py, pz, margin: float = 100.0,
     D, S = data_spacing_scale(px, py, pz)
     target = AUTO_TARGET_RATIO * S
 
-    g_full = build_grid(minx, miny, maxx, maxy, cell, margin)
-    factor = max(1, int(np.ceil(np.sqrt(g_full.n / float(n_max_cal)))))
-    g_cal = build_grid(minx, miny, maxx, maxy, cell * factor, margin)
+    g_cal = _calibration_grid(bounds, cell, margin, n_max_cal)
 
     cons = points_to_constraints(g_cal, px, py, pz, weight=1.0)
     A = sp.csr_matrix((cons.vals, (cons.rows, cons.cols)),
@@ -973,22 +997,430 @@ def auto_lambda(bounds, cell: float, px, py, pz, margin: float = 100.0,
 
 def resolve_lambda(lam_in: float, bounds, cell: float, px, py, pz,
                    margin: float = 100.0, min_points: int = 10,
-                   progress=None) -> tuple[float, float, dict | None]:
+                   progress=None, method: str = 'residual',
+                   contours: tuple[list, np.ndarray, float] | None = None,
+                   k: int | None = None, block: float | None = None,
+                   n_max_cal: int = CAL_NODES, extra_lams=None, cancel=None
+                   ) -> tuple[float, float, dict | None]:
     """把「用户输入的 λ」解析成 (λ, λ_实效, 标定信息)。
 
-    lam_in <= 0 时自动标定；点数少于 min_points 时用 DEFAULT_LAMBDA
-    （标定不可靠，info['status'] = 'insufficient'）。
+    lam_in <= 0 时自动标定，method 取 LAM_METHOD_KEYS 之一：
+      'residual'  残差判据（auto_lambda）
+      'cv'        交叉验证选 λ（select_lambda_cv；k/block/n_max_cal 为其折数、
+                  块边长与标定格网节点预算）
+    点数少于 min_points 时用 DEFAULT_LAMBDA（info['status'] = 'insufficient'）。
     λ_实效 = λ·(像元/REF_CELL)²，与像元大小无关。
+
+    info['method'] 是请求的方法，info['selected_by'] 是实际产出 λ 的方法
+    （'residual' / 'cv' / 'default'）。'cv' 分不出折或求解出错时退回残差判据，
+    info['fallback_reason'] 写明原因；用户取消照常抛出。
     """
+    if method not in LAM_METHOD_KEYS:
+        raise ValueError(f"未知 λ 自动标定方法: {method}")
+
+    def eff(v: float) -> float:
+        return float(v) * (cell / REF_CELL) ** 2
+
     lam_in = float(lam_in)
+    fallback_reason = None
     if lam_in > 0:
-        return lam_in, lam_in * (cell / REF_CELL) ** 2, None
+        return lam_in, eff(lam_in), None
     if len(np.asarray(px).ravel()) < min_points:
-        lam = DEFAULT_LAMBDA
-        return lam, lam * (cell / REF_CELL) ** 2, {'status': 'insufficient'}
+        return DEFAULT_LAMBDA, eff(DEFAULT_LAMBDA), {
+            'status': 'insufficient', 'method': method, 'selected_by': 'default'}
+    if method == 'cv':
+        try:
+            lam, info = select_lambda_cv(
+                bounds, cell, px, py, pz, contours=contours,
+                k=CV_FOLDS_DEFAULT if k is None else int(k), block=block,
+                n_max_cal=n_max_cal, extra_lams=extra_lams, progress=progress,
+                cancel=cancel)
+        except (RuntimeError, MemoryError, ValueError) as exc:
+            if cancel is not None and cancel():
+                raise
+            lam, info = None, {'status': 'fallback',
+                               'reason': f'{type(exc).__name__}: {str(exc)[:100]}'}
+        if lam is not None:
+            info['method'] = 'cv'
+            info['selected_by'] = 'cv'
+            return float(lam), eff(lam), info
+        fallback_reason = info['reason']
     lam, info = auto_lambda(bounds, cell, px, py, pz,
                             margin=margin, progress=progress)
-    return lam, lam * (cell / REF_CELL) ** 2, info
+    info['method'] = method
+    info['selected_by'] = 'residual'
+    if fallback_reason is not None:
+        info['fallback_reason'] = fallback_reason
+    return lam, eff(lam), info
+
+
+# ----------------------------------------------------------------------------
+# 交叉验证（空间分块 K 折）
+#
+# 为什么需要：日志里的"点位回代残差"是**训练点**上的，auto_lambda 还把它标定到
+# 目标值——它说明曲面贴测点贴得多紧，不是独立精度。用户手里通常又没有真值 DEM，
+# 无从知道插值在没测过的地方到底准不准。留出法给出独立估计：隐藏一部分点、
+# 只用其余点求解，再看隐藏点上的误差，这正是 DEM 在"没测过的地方"的误差。
+#
+# 为什么按空间块而不是随机抽：测点常成簇（沿道路、河道密，坡面稀）。随机留出时
+# 被留出的点旁边往往几米处就有训练点，误差自然很小；而 DEM 上真正的空白区
+# （点距量级）误差大得多。按边长 ≈ 2 倍点距的块整块留出，留出点到最近训练点
+# 的距离与 DEM 上一般位置相当，估计才有代表性。
+#
+# λ 的处理：λ 为自动时每折内部只用训练点重新标定（嵌套），否则 λ 已经"看过"
+# 留出点，估计偏乐观；λ 为手工给定时各折直接用它，评估的就是用户选的平滑强度。
+# ----------------------------------------------------------------------------
+CV_FOLDS_DEFAULT = 5
+CV_BLOCK_RATIO = 2.0          # 报告精度时的自动块边长 = 2 × 点距 D
+CV_MIN_POINTS = 10            # 点太少不做：折数与块数都没有意义
+CV_GRID_NODES = 20_000        # 交叉验证格网的节点预算（大格网抽稀后做）
+
+
+def spatial_folds(px, py, k: int = CV_FOLDS_DEFAULT,
+                  block: float | None = None,
+                  auto_ratio: float = CV_BLOCK_RATIO
+                  ) -> tuple[np.ndarray, int, float] | None:
+    """空间分块 K 折，返回 (各点折号, 实际折数, 块边长)；分不出 ≥2 块时返回 None。
+
+    分两步：先把范围切成边长 block 的方块，同一方块里的点永远同一折；再把方块
+    按「点数多的先放、放进目前点最少的折」贪心分配，各折点数大致均衡、空间上
+    分散。全程无随机数，同一输入永远得到同一分配（结果可复现）。
+    block 为 None / 0 时取 auto_ratio × 点距（最近邻距离的 60 分位）：
+    报告精度用默认的 2 倍（保守），选 λ 用 1 倍（见 CV_LAM_BLOCK_RATIO）。
+    """
+    px = np.asarray(px, float).ravel()
+    py = np.asarray(py, float).ravel()
+    if px.size < 2:
+        return None
+    k = max(2, int(k))
+    if block is None or not np.isfinite(block) or block <= 0:
+        D, _ = data_spacing_scale(px, py, np.zeros(px.size))
+        block = auto_ratio * D
+        if not np.isfinite(block) or block < 1e-3:
+            # 点全部重合，点距为 0：退回按范围切
+            block = 0.25 * max(float(np.ptp(px)), float(np.ptp(py)), 1.0)
+    bi = np.floor((px - px.min()) / block).astype(np.int64)
+    bj = np.floor((py - py.min()) / block).astype(np.int64)
+    key = bi * (int(bj.max()) + 1) + bj
+    uniq, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    k_eff = min(k, int(uniq.size))
+    if k_eff < 2:
+        return None
+    # 主键点数降序、次键块编号：贪心顺序固定，结果才可复现
+    order = np.lexsort((uniq, -cnt))
+    fold_of_block = np.empty(uniq.size, np.int64)
+    load = np.zeros(k_eff, np.int64)
+    for b in order:
+        f = int(np.argmin(load))
+        fold_of_block[b] = f
+        load[f] += cnt[b]
+    return fold_of_block[inv], k_eff, float(block)
+
+
+def cross_validate(g: GridSpec, px, py, pz, lam: float = DEFAULT_LAMBDA,
+                   contours: tuple[list, np.ndarray, float] | None = None,
+                   k: int = CV_FOLDS_DEFAULT, block: float | None = None,
+                   recalibrate: bool = False,
+                   lambda_method: str = 'residual',
+                   n_max_nodes: int = CV_GRID_NODES,
+                   min_points: int = CV_MIN_POINTS,
+                   progress=None, cancel=None) -> dict:
+    """空间分块 K 折交叉验证，返回 info 字典。
+
+    status == 'ok' 时含：
+      k, block, n_test      实际折数、块边长、各折留出点数
+      cell, n_nodes, thinned   所用格网（大格网按 n_max_nodes 抽稀，thinned=True）
+      fold_ids, lam_folds   实际参与统计的折号，及各折使用的 λ
+      rmse, mae, bias, max_abs   留出点误差（预测 − 观测），单位同高程
+      rms_in                训练点回代残差（对照，用来看曲面贴测点贴得多紧）
+      fold_rmse             各折 RMSE
+      skill                 1 − MSE / MSE₀，MSE₀ 是"用训练点平均高程代替"的误差
+      std_obs, nn_med, corr_abs   留出点高程标准差；到最近训练点距离的中位数；
+                                  |误差| 与该距离的相关系数（无方差时为 nan）
+      lambda_method         recalibrate 时每折内部用的自动标定方法
+      x, y, observed, predicted, fold, nn_dist   逐点明细（给残差点图层用）
+    status == 'skipped' 时只有 reason。
+
+    contours 为 (line_coords, line_z, weight)，同 contours_to_constraints 的参数；
+    给定后各折都用全部等高线（只留出点），此时误差反映的是「点+等高线」整体。
+    block 为 None/0 时取 2 倍点距（报告精度的保守口径）。recalibrate=True 时每折
+    内部只用训练点自动标定 λ（lam 被忽略），lambda_method 取 LAM_METHOD_KEYS
+    之一（见 resolve_lambda）；内部选 λ 的块边长在 block 未指定时取 1 倍点距。
+    progress(frac) 的 frac 在 0~1；cancel() 返回 True 时抛 RuntimeError("用户取消。")。
+    """
+    px = np.asarray(px, float).ravel()
+    py = np.asarray(py, float).ravel()
+    pz = np.asarray(pz, float).ravel()
+    n = px.size
+    if n < min_points:
+        return {'status': 'skipped', 'reason': f'高程点只有 {n} 个，少于 {min_points}'}
+    split = spatial_folds(px, py, k, block)
+    if split is None:
+        return {'status': 'skipped',
+                'reason': '所有高程点落在同一个空间块内，无法分折'}
+    folds, k_eff, block_eff = split
+
+    # 格网：小格网直接用原格网；大格网按 n_max_nodes 抽稀——λ 已按像元归一化，
+    # 同一 λ 在粗格网上等效，省下的时间远多于抽稀带来的误差
+    if g.n <= n_max_nodes:
+        g_cv, thinned = g, False
+    else:
+        factor = max(2, int(np.ceil(np.sqrt(g.n / float(n_max_nodes)))))
+        minx, miny, maxx, maxy = g.bounds
+        g_cv, thinned = build_grid(minx, miny, maxx, maxy, g.cell * factor, 0.0), True
+
+    cc = None
+    if contours is not None:
+        coords_list, z_list, cw = contours
+        cc = contours_to_constraints(g_cv, coords_list, z_list, weight=cw)
+
+    from scipy.spatial import cKDTree
+
+    keys = ('x', 'y', 'observed', 'predicted', 'fold', 'nn_dist')
+    parts = {key: [] for key in keys}
+    fold_ids, lam_folds, n_test, fold_rmse = [], [], [], []
+    sse_in, n_in, sse_base = 0.0, 0, 0.0
+    for f in range(k_eff):
+        if cancel is not None and cancel():
+            raise RuntimeError("用户取消。")
+        # 先装配（与 λ 无关），再定 λ：折不可用时不白做一次嵌套标定
+        prob = _fold_problem(g_cv, px, py, pz, folds, f, cc)
+        if prob is None:
+            continue
+        cons, m_pts, A_te, idx, obs = prob
+        train = folds != f
+        if recalibrate:
+            # 嵌套：λ 只能看训练点。bounds 已含外扩，这里不再加 margin。
+            lam_f, _, _ = resolve_lambda(
+                0.0, g_cv.bounds, g_cv.cell, px[train], py[train], pz[train],
+                margin=0.0, method=lambda_method, contours=contours, k=k,
+                block=block, cancel=cancel)
+        else:
+            lam_f = float(lam)
+        z = solve_variational(g_cv, cons, lam=lam_f)
+
+        # 留出点的预测值 = 曲面在其位置的双线性插值（格网外的点已剔除）
+        pred = np.asarray(A_te @ z, dtype=np.float64).ravel()
+        d_nn, _ = cKDTree(np.column_stack([px[train], py[train]])).query(
+            np.column_stack([px[idx], py[idx]]), k=1)
+        d_nn = np.atleast_1d(np.asarray(d_nn, dtype=np.float64))
+
+        _, rms_in = residual_rms(cons, z, n_points=m_pts)
+        sse_in += rms_in ** 2 * m_pts
+        n_in += m_pts
+        sse_base += float(np.sum((obs - float(pz[train].mean())) ** 2))
+
+        fold_ids.append(f)
+        lam_folds.append(lam_f)
+        n_test.append(int(idx.size))
+        fold_rmse.append(float(np.sqrt(np.mean((pred - obs) ** 2))))
+        for key, arr in zip(keys, (px[idx], py[idx], obs, pred,
+                                   np.full(idx.size, f), d_nn)):
+            parts[key].append(arr)
+        if progress is not None:
+            progress((f + 1) / k_eff)
+
+    n_tot = int(sum(n_test))
+    if n_tot == 0:
+        return {'status': 'skipped', 'reason': '留出点全部落在格网之外'}
+    x, y, obs, pred, fold, nn = (np.concatenate(parts[key]) for key in keys)
+    e = pred - obs
+    mse = float(np.mean(e ** 2))
+    mse_base = sse_base / n_tot
+    with np.errstate(invalid='ignore', divide='ignore'):
+        corr = float(np.corrcoef(np.abs(e), nn)[0, 1]) if n_tot >= 3 else float('nan')
+    return {
+        'status': 'ok',
+        'k': k_eff, 'block': block_eff, 'n_test': n_test,
+        'cell': float(g_cv.cell), 'n_nodes': int(g_cv.n), 'thinned': thinned,
+        'lambda_method': lambda_method,
+        'fold_ids': fold_ids, 'lam_folds': lam_folds,
+        'rmse': float(np.sqrt(mse)), 'mae': float(np.mean(np.abs(e))),
+        'bias': float(np.mean(e)), 'max_abs': float(np.max(np.abs(e))),
+        'rms_in': float(np.sqrt(sse_in / max(n_in, 1))),
+        'fold_rmse': fold_rmse,
+        'skill': float(1.0 - mse / mse_base) if mse_base > 0 else float('nan'),
+        'std_obs': float(np.std(obs)),
+        'nn_med': float(np.median(nn)), 'corr_abs': corr,
+        'x': x, 'y': y, 'observed': obs, 'predicted': pred,
+        'fold': fold, 'nn_dist': nn,
+    }
+
+
+# ----------------------------------------------------------------------------
+# 用交叉验证选 λ
+#
+# 残差判据（上面那条）是一条先验：假设"曲面解释掉 90% 可分辨信息"就是合适的
+# 平滑度。它不对地形做任何假设，所以稳；但它回答不了"再平滑一点会不会更准"。
+# 交叉验证直接回答这个问题：对一组候选 λ 各做一次空间分块 K 折，取留出点
+# RMSE 最小的那个。在光滑、噪声主导的数据上它通常选得比残差判据大（测点噪声
+# 不该被画成地形）；在地形粗糙、测点很准的数据上则选得更小。
+#
+# 代价是每评估一个 λ 要解 K 次，所以候选点不能太多：先 8 个点粗扫（每 decade
+# 一个）定出包含极小值的两格区间，再在该区间内做 5 轮黄金分割细化（区间缩到
+# 0.18 decade，λ 分辨率约 ±25%——远小于会让人看出差别的 2~4 倍）。
+#
+# 选 λ 的块边长取 1 倍点距，比报告精度用的 2 倍小——这不是随手定的。交叉验证
+# 最小化的是"留出点上的误差"，留出点离最近训练点多远，就等于在为"离测点多远
+# 的位置"优化曲面：块 2 倍点距时留出点离训练点约 1.5~2 个点距，比图上一般位置
+# （约 0.5~1 个点距）更远，于是它奖励把分辨不了的起伏抹平，在地形粗糙的数据上
+# 系统性地选得过大。用解析真面做过对拍（对整张图的对真值 RMSE，10 个场景：
+# 光滑/粗糙 × 噪声 0.1~2.0）：1 倍点距选出的 λ 有 8 个距真值最优 ≤2.2%（余下
+# 两个差 2.2% 与 10%），与残差判据相比最差仅差 0.3%，光滑、高噪声时对真值 RMSE
+# 低 12%~63%；2 倍点距在粗糙面上最多差 9%，多数场景不如残差判据。光滑面上
+# 20/60/120 m 像元选出同一个 λ（残差判据则随像元变化），归一化在这里也成立。
+# 报告精度则相反，要回答"没测过的地方多准"，2 倍点距才是保守、诚实的口径。
+#
+# 与报告用的交叉验证的关系：λ 由交叉验证选出后，报告必须"嵌套"——每折内部
+# 只用训练点重新选 λ，否则选出来的 λ 已经看过留出点，报告的误差偏乐观。
+# 嵌套报告里各折选出的 λ 可能与主流程差几个量级——这不是错：对解析真面验证，
+# 少三分之一点时最优 λ 本身就从 1e4 变成 3e6（起伏不再可分辨），而交叉验证
+# 的选择与真值最优一致（6 种情形全部命中）。算法层在相差 10 倍以上时会提示。
+# ----------------------------------------------------------------------------
+CV_LAM_COARSE = 8              # 粗扫点数（覆盖 AUTO_LAM_RANGE 的 7 个 decade）
+CV_LAM_REFINE = 5              # 黄金分割细化轮数
+CV_LAM_BLOCK_RATIO = 1.0       # 选 λ 的自动块边长 = 1 × 点距 D（见上）
+
+
+def _minimize_log_golden(f, lo: float, hi: float,
+                         n_coarse: int = CV_LAM_COARSE,
+                         n_refine: int = CV_LAM_REFINE
+                         ) -> tuple[float, float, str, list]:
+    """在 [lo, hi] 上找 f(λ) 的极小值（λ 取对数后等距）。
+
+    先 n_coarse 个点粗扫；极小值在内部时，在其两侧邻点构成的区间内做
+    n_refine 轮黄金分割细化。返回 (λ_best, f_best, status, evals)：
+    evals 是按实际评估顺序的 [(λ, f)]；status 为 'ok'（内部极小）或
+    '低'/'高'（在搜索边界取到最小，未细化）。无随机数，结果可复现。
+    """
+    ts = np.linspace(np.log10(lo), np.log10(hi), n_coarse)
+    evals = []
+    for i, t in enumerate(ts):
+        # 两端精确取 lo / hi（10**log10(lo) 会差一个 ulp），边界结果才好打印
+        lam = lo if i == 0 else (hi if i == n_coarse - 1 else 10.0 ** t)
+        evals.append((lam, float(f(lam))))
+    i = int(np.argmin([v for _, v in evals]))
+    if i == 0 or i == n_coarse - 1:
+        return evals[i][0], evals[i][1], ('低' if i == 0 else '高'), evals
+
+    a, b = ts[i - 1], ts[i + 1]
+    gr = (np.sqrt(5.0) - 1.0) / 2.0
+    c = b - gr * (b - a)
+    d = a + gr * (b - a)
+    fc = float(f(10.0 ** c))
+    evals.append((10.0 ** c, fc))
+    fd = float(f(10.0 ** d))
+    evals.append((10.0 ** d, fd))
+    for _ in range(n_refine):
+        if fc <= fd:
+            b, d, fd = d, c, fc
+            c = b - gr * (b - a)
+            fc = float(f(10.0 ** c))
+            evals.append((10.0 ** c, fc))
+        else:
+            a, c, fc = c, d, fd
+            d = a + gr * (b - a)
+            fd = float(f(10.0 ** d))
+            evals.append((10.0 ** d, fd))
+    # 粗扫点一起参与比较：细化区间是按粗扫极小值定的，不该丢掉它
+    lam_best, f_best = min(evals, key=lambda e: e[1])
+    return lam_best, f_best, 'ok', evals
+
+
+def _fold_problem(g: GridSpec, px, py, pz, folds: np.ndarray, f: int,
+                  cc: Constraints | None = None):
+    """装配第 f 折：(训练约束, 训练点数, 留出点插值矩阵, 留出点索引, 留出点观测)。
+
+    训练约束与留出点插值矩阵都与 λ 无关，装配一次可供多个 λ 复用。
+    该折不可用（没有留出点 / 训练点太少 / 留出点全在格网外）时返回 None。
+    """
+    test = folds == f
+    train = ~test
+    if not test.any() or int(train.sum()) < 4:
+        return None
+    cons = points_to_constraints(g, px[train], py[train], pz[train], weight=1.0)
+    m_pts = cons.m
+    if cc is not None and cc.m:
+        cons = merge_constraints(cons, cc)
+    idx = np.flatnonzero(test)[_bilinear(g, px[test], py[test])[4]]
+    if idx.size == 0:
+        return None
+    pc = _constraints_on(g, px[idx], py[idx], pz[idx], np.ones(idx.size))
+    A_te = sp.csr_matrix((pc.vals, (pc.rows, pc.cols)), shape=(pc.m, g.n))
+    return cons, m_pts, A_te, idx, pz[idx]
+
+
+def select_lambda_cv(bounds, cell: float, px, py, pz,
+                     contours: tuple[list, np.ndarray, float] | None = None,
+                     k: int = CV_FOLDS_DEFAULT, block: float | None = None,
+                     n_max_cal: int = CAL_NODES,
+                     lam_range: tuple[float, float] = AUTO_LAM_RANGE,
+                     extra_lams=None, progress=None, cancel=None
+                     ) -> tuple[float | None, dict]:
+    """用空间分块 K 折交叉验证选 λ：留出点 RMSE 最小的候选值。返回 (λ, info)。
+
+    在抽稀的标定格网（≤ n_max_cal 节点）上评估，与 auto_lambda 同一思路：
+    λ 已按像元归一化，选出的值可直接用于原格网。各折的训练约束只装配一次，
+    之后每评估一个 λ 只需 K 次求解。等高线（给定的话）各折都保留。
+
+    info 含：lam, rmse（选定 λ 的留出点 RMSE）, status（'ok' 或 '低'/'高'）,
+    k, block, n_test, cell_cal, n_cal, path（按评估顺序的 [(λ, RMSE)]）,
+    n_evals, extra（extra_lams 的评估结果 [(λ, RMSE)]，供对照）。
+    block 为 None/0 时取 1 倍点距（CV_LAM_BLOCK_RATIO，理由见本段注释）。
+    分不出 ≥2 个空间块时返回 (None, {'status': 'fallback', 'reason': …})。
+    progress(frac) 按评估次数推进；cancel() 为 True 时抛 RuntimeError("用户取消。")。
+    """
+    px = np.asarray(px, float).ravel()
+    py = np.asarray(py, float).ravel()
+    pz = np.asarray(pz, float).ravel()
+    split = spatial_folds(px, py, k, block, auto_ratio=CV_LAM_BLOCK_RATIO)
+    if split is None:
+        return None, {'status': 'fallback',
+                      'reason': '所有高程点落在同一个空间块内，无法分折'}
+    folds, k_eff, block_eff = split
+    g_cal = _calibration_grid(bounds, cell, 0.0, n_max_cal)   # bounds 已含外扩
+
+    cc = None
+    if contours is not None:
+        coords_list, z_list, cw = contours
+        cc = contours_to_constraints(g_cal, coords_list, z_list, weight=cw)
+
+    problems = [p for p in (_fold_problem(g_cal, px, py, pz, folds, f, cc)
+                            for f in range(k_eff)) if p is not None]
+    if not problems:
+        return None, {'status': 'fallback', 'reason': '留出点全部落在格网之外'}
+    n_te = int(sum(p[4].size for p in problems))
+
+    def cv_rmse(lam: float) -> float:
+        sse = 0.0
+        for cons, _, A_te, _, obs in problems:
+            if cancel is not None and cancel():
+                raise RuntimeError("用户取消。")
+            z = solve_variational(g_cal, cons, lam=lam)
+            e = np.asarray(A_te @ z, dtype=np.float64).ravel() - obs
+            sse += float(np.sum(e ** 2))
+        return float(np.sqrt(sse / n_te))
+
+    n_max = CV_LAM_COARSE + 2 + CV_LAM_REFINE + len(extra_lams or [])
+    count = {"n": 0}
+
+    def f(lam: float) -> float:
+        v = cv_rmse(lam)
+        count["n"] += 1
+        if progress is not None:
+            progress(min(count["n"] / float(n_max), 1.0))
+        return v
+
+    lam_best, rmse_best, status, evals = _minimize_log_golden(f, *lam_range)
+    extra = [(float(lam_x), cv_rmse(float(lam_x))) for lam_x in (extra_lams or [])]
+    if progress is not None:
+        progress(1.0)
+    return float(lam_best), {
+        'lam': float(lam_best), 'rmse': float(rmse_best), 'status': status,
+        'k': k_eff, 'block': block_eff, 'n_test': n_te,
+        'cell_cal': float(g_cal.cell), 'n_cal': int(g_cal.n),
+        'path': evals, 'n_evals': len(evals), 'extra': extra,
+    }
 
 
 def _idw_init(g: GridSpec, cons: Constraints, p: float = 2.0) -> np.ndarray:

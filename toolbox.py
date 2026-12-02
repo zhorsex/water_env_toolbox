@@ -82,7 +82,7 @@ TOOLS: tuple[ToolInfo, ...] = (
             '由高程点（可选等高线、边界多边形）生成连续 DEM。'
             '内核与 ArcGIS「地形转栅格」（ANUDEM）一致：数据保真 + 薄板曲率惩罚，'
             '规则格网有限差分、稀疏求解；λ 与像元自动标定，'
-            '点稀疏区与边界外侧自动外推，可填浅洼。'
+            '点稀疏区与边界外侧自动外推，可填浅洼；支持交叉验证。'
         ),
         summary_en=(
             'Builds a continuous DEM from spot heights, optionally with contour '
@@ -91,7 +91,7 @@ TOOLS: tuple[ToolInfo, ...] = (
             'penalty, finite differences on a regular grid, sparse solver. '
             'Lambda and cell size are calibrated automatically; sparse areas and '
             'zones outside the boundary are extrapolated; shallow sinks can be '
-            'filled.'
+            'filled. Accuracy can be estimated by spatial cross-validation.'
         ),
         limits_zh=(
             '未实现 drainage enforcement（河流线约束、伪洼地消除），'

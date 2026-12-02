@@ -30,7 +30,6 @@ __copyright__ = '(C) 2026 by 张浩然'
 
 __revision__ = '$Format:%H$'
 
-import sys
 from pathlib import Path
 
 from qgis.core import QgsApplication
@@ -38,14 +37,11 @@ from qgis.PyQt.QtCore import QCoreApplication, QTranslator
 
 from .water_env_toolbox_provider import WaterEnvToolboxProvider
 
-# Add this plugin's folder to Python's import path, so its modules can also
-# be imported by their bare names (e.g. "import my_plugin_provider").
-# The generated code doesn't rely on this: it uses relative imports
-# ("from .module import ...").
-cmd_folder = str(Path(__file__).parent)
-
-if cmd_folder not in sys.path:
-    sys.path.insert(0, cmd_folder)
+# 不要像 Plugin Builder 模板那样把本目录 sys.path.insert(0, ...)：QGIS 卸载插件
+# 只清 sys.modules、不清 sys.path。重载时 import water_env_toolbox 会命中同目录
+# 下的 water_env_toolbox.py（单文件），相对导入随即报
+# "attempted relative import with no known parent package"。
+# 本包全部使用相对导入，不需要这个注入。
 
 
 class WaterEnvToolboxPlugin:

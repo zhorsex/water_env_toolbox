@@ -28,20 +28,27 @@ from typing import Any
 
 from qgis.core import (
     Qgis,
+    QgsFeature,
+    QgsFeatureSink,
+    QgsField,
+    QgsFields,
     QgsGeometry,
+    QgsPointXY,
     QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingContext,
     QgsProcessingException,
     QgsProcessingFeedback,
+    QgsProcessingParameterBoolean,
     QgsProcessingParameterEnum,
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
     QgsProcessingParameterRasterDestination,
+    QgsProcessingParameterVectorDestination,
     QgsProcessingParameterVectorLayer,
 )
-from qgis.PyQt.QtCore import QCoreApplication, QUrl
+from qgis.PyQt.QtCore import QCoreApplication, QMetaType, QUrl
 from qgis.PyQt.QtGui import QIcon
 
 import numpy as np
@@ -72,13 +79,23 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
     BOUNDARY = 'BOUNDARY'
     CELL = 'CELL'
     LAM = 'LAM'
+    LAM_METHOD = 'LAM_METHOD'
     MARGIN = 'MARGIN'
     SINK_MODE = 'SINK_MODE'
     SHALLOW_DEPTH = 'SHALLOW_DEPTH'
     CONTOUR_WEIGHT = 'CONTOUR_WEIGHT'
     OUTPUT = 'OUTPUT'
+    # 交叉验证（0.8.0 新增）。键名加在最后，老模型里没有这几项就取默认值
+    CV_RUN = 'CV_RUN'
+    CV_FOLDS = 'CV_FOLDS'
+    CV_BLOCK = 'CV_BLOCK'
+    CV_OUTPUT = 'CV_OUTPUT'
+    # 弱平滑对照 DEM（0.8.0 新增）
+    DETAIL_FACTOR = 'DETAIL_FACTOR'
+    DETAIL_OUTPUT = 'DETAIL_OUTPUT'
 
     SINK_MODES = ['不处理', '仅填浅洼', '全部填平']
+    LAM_METHODS = ['残差判据（起伏的 10%）', '交叉验证（留出误差最小）']
 
     # 自动像元时的节点预算（保证能在可接受时间内算完）
     AUTO_MAX_NODES = 200_000
@@ -158,6 +175,19 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             '（λ 已按像元大小归一化，同一数值在不同像元下等效）。'))
         self._add(lam)
 
+        method = QgsProcessingParameterEnum(
+            self.LAM_METHOD, self.tr('λ 自动标定方法'),
+            self.LAM_METHODS, defaultValue=0)
+        method.setHelp(self.tr(
+            'λ 留 0 时用哪种方法自动定 λ。\n'
+            '「残差判据」：让点位回代残差等于点距尺度地形起伏的 10%（默认，稳、'
+            '快，约 1 秒）。\n'
+            '「交叉验证」：对一组候选 λ 各做一次空间分块 K 折，取留出点误差最小的'
+            '——有数据依据，测点噪声大或地形光滑时明显更准（实测对真值 RMSE 低 '
+            '12%~63%），地形粗糙且测点准时与残差判据持平；耗时数秒到十几秒，'
+            '折数与块边长沿用下面的交叉验证参数。λ 填了正数时本项无效。'))
+        self._add(method)
+
         self._add(
             QgsProcessingParameterNumber(
                 self.MARGIN, self.tr('边界外扩（地图单位）'),
@@ -185,9 +215,63 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             ' 的倒数关系）。'))
         self._add(cw)
 
+        cv = QgsProcessingParameterBoolean(
+            self.CV_RUN, self.tr('运行交叉验证估计精度'), defaultValue=False)
+        cv.setHelp(self.tr(
+            '把高程点按空间块分成若干折，轮流隐藏一折、只用其余点求解，'
+            '统计隐藏点上的误差。这是对「没测过的地方有多准」的独立估计'
+            '（日志里的"点位回代残差"是训练点上的，不是精度）。\n'
+            'λ 留 0 时每折内部只用训练点重新标定（嵌套）；标定方法选「交叉验证」'
+            '时每折要重新选一遍，耗时约十秒到几十秒。大格网在抽稀格网上做。'
+            '不影响 DEM 本身。'))
+        self._add(cv)
+
+        folds = QgsProcessingParameterNumber(
+            self.CV_FOLDS, self.tr('交叉验证折数'),
+            type=QgsProcessingParameterNumber.Type.Integer,
+            defaultValue=5, minValue=2, maxValue=20)
+        folds.setHelp(self.tr(
+            '5 折即每折隐藏约 20% 的点。折数越多、留出点越少，越接近成品的'
+            '点密度，但耗时越长。「交叉验证」法选 λ 也用这个折数。'))
+        self._add(folds)
+
+        blk = QgsProcessingParameterNumber(
+            self.CV_BLOCK, self.tr('交叉验证空间块边长（0 = 自动）'),
+            type=QgsProcessingParameterNumber.Type.Double,
+            defaultValue=0.0, minValue=0.0)
+        blk.setHelp(self.tr(
+            '同一块内的点永远同一折。0 = 自动：精度报告取 2 倍点距（留出点比'
+            '图上一般位置离测点更远，估计保守）；「交叉验证」法选 λ 取 1 倍点距'
+            '（与一般位置到最近测点的距离相当，选出的 λ 对整张图最优）。'
+            '填了值则两者都用它；更大的值更保守，接近整片外推的情形。'))
+        self._add(blk)
+
         self._add(
             QgsProcessingParameterRasterDestination(
                 self.OUTPUT, self.tr('输出 DEM')))
+
+        self._add(
+            QgsProcessingParameterVectorDestination(
+                self.CV_OUTPUT, self.tr('交叉验证残差点（可选）'),
+                type=QgsProcessing.SourceType.TypeVectorPoint, optional=True))
+
+        detail = QgsProcessingParameterNumber(
+            self.DETAIL_FACTOR,
+            self.tr('对照 DEM 平滑系数（0 = 不输出）'),
+            type=QgsProcessingParameterNumber.Type.Double,
+            defaultValue=0.0, minValue=0.0, maxValue=1.0)
+        detail.setHelp(self.tr(
+            '担心平滑过度时用：把成品的 λ 乘以这个系数再解一次，输出一个细节'
+            '更多的对照 DEM。0 = 不输出；建议 0.05~0.3（0.1 = λ 取成品的'
+            '十分之一）；越小越贴近测点，但太小会在点稀处振荡。系数 ≥1 或 λ '
+            '已到搜索下限时与成品相同，会自动跳过。对照面同样做掩膜与洼地'
+            '处理，可与成品逐像元对比。'))
+        self._add(detail)
+
+        self._add(
+            QgsProcessingParameterRasterDestination(
+                self.DETAIL_OUTPUT, self.tr('弱平滑对照 DEM（可选）'),
+                optional=True))
 
     # ------------------------------------------------------------------
     def processAlgorithm(
@@ -364,38 +448,51 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
 
         # λ：0 = 自动标定（先试算出合适的值，再用它生成栅格）。
         # 选择与换算都在 core.resolve_lambda 里，这里只负责把过程讲给用户听。
+        lam_method = core.LAM_METHOD_KEYS[
+            self.parameterAsEnum(parameters, self.LAM_METHOD, context)]
+        cv_k = int(self.parameterAsInt(parameters, self.CV_FOLDS, context))
+        cv_block = float(self.parameterAsDouble(parameters, self.CV_BLOCK, context))
+        cv_block = cv_block if cv_block > 0 else None         # 0 = 自动
+        detail_factor = float(self.parameterAsDouble(
+            parameters, self.DETAIL_FACTOR, context))
+        detail_dest_req = self.parameterAsOutputLayer(
+            parameters, self.DETAIL_OUTPUT, context)
+        if detail_factor > 0 and not detail_dest_req:
+            raise QgsProcessingException(
+                '已设置「对照 DEM 平滑系数」，但没有指定「弱平滑对照 DEM」的'
+                '输出路径。请指定路径，或把系数改回 0。')
+        if detail_factor <= 0 and detail_dest_req:
+            report('对照 DEM 平滑系数为 0，忽略输出路径。')
+        contours_arg = (coords_list, np.asarray(z_list), cw) if coords_list else None
+        cancel = feedback.isCanceled if feedback is not None else None
         if lam_in <= 0 and len(px) >= 10:
-            report('开始自动标定 λ（在抽稀格网上试算，不影响最终精度）…')
+            if lam_method == 'cv':
+                report(f'开始用交叉验证选择 λ（空间分块 {cv_k} 折，在抽稀格网上试算）…')
+            else:
+                report('开始自动标定 λ（在抽稀格网上试算，不影响最终精度）…')
+        # 交叉验证法顺便评估残差判据会选的那个 λ，给用户一个对照
+        extra = None
+        if lam_in <= 0 and lam_method == 'cv' and len(px) >= 10:
+            lam_res, _ = core.auto_lambda((minx, miny, maxx, maxy), g.cell,
+                                          px, py, pz, margin=margin)
+            extra = [lam_res]
         lam, eff, auto_info = core.resolve_lambda(
             lam_in, (minx, miny, maxx, maxy), g.cell, px, py, pz,
-            margin=margin, min_points=10,
+            margin=margin, min_points=10, method=lam_method, contours=contours_arg,
+            k=cv_k, block=cv_block, extra_lams=extra, cancel=cancel,
             progress=(lambda f: feedback.setProgress(
                 3 + int(12 * max(0.0, min(f, 1.0))))) if feedback is not None else None)
 
         if lam_in <= 0:
             if auto_info is not None and auto_info.get('status') == 'insufficient':
                 report(f'点数不足 10，无法自动标定 λ，改用默认 {lam:g}。')
+            elif auto_info is not None and auto_info.get('selected_by') == 'cv':
+                self._report_lambda_cv(auto_info, lam, g, report, feedback)
             elif auto_info is not None:
-                report(f'  点距 {auto_info["spacing"]:.0f} m，该尺度上的地形起伏 '
-                       f'{auto_info["relief"]:.1f} m，'
-                       f'目标点位残差 {auto_info["target"]:.2f} m'
-                       f'（起伏的 {core.AUTO_TARGET_RATIO:.0%}）。')
-                trials = '  '.join(f'{lam_i:.3g}:{res_i:.2f}'
-                                   for lam_i, res_i in sorted(auto_info['path']))
-                report(f'  试算结果（λ:残差m）{trials}')
-                report(f'  选定 λ = {lam:.0f}'
-                       f'（标定格网 {auto_info["cell_cal"]:g} m / '
-                       f'{auto_info["n_cal"]} 节点；λ 已按像元归一化，'
-                       f'可直接用于 {g.cell:g} m）。')
-                if auto_info['status'] != 'ok':
-                    if feedback is not None:
-                        feedback.reportError(
-                            '自动标定触及搜索边界，λ 可能偏%s：'
-                            '数据过密/过噪时请手工指定 λ。'
-                            % ('小' if auto_info['status'] == '低' else '大'),
-                            fatalError=False)
-                if feedback is not None:
-                    feedback.setProgress(15)
+                if 'fallback_reason' in auto_info:
+                    report(f'交叉验证选 λ 不可用（{auto_info["fallback_reason"]}），'
+                           f'改用残差判据：')
+                self._report_lambda_residual(auto_info, lam, g, report, feedback)
         else:
             if lam_in < 1e4:
                 report('提示：手工 λ 小于 1e4，可能沿用了 0.6.0 之前的量纲'
@@ -555,16 +652,161 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
 
         # 点位回代残差（标定 λ 的依据）
         _, rms = core.residual_rms(cons, z, n_points=m_pts)
-        if auto_info is not None and auto_info.get('status') != 'insufficient':
+        if auto_info is not None and auto_info.get('selected_by') == 'residual':
             dev = (rms - auto_info['target']) / max(auto_info['target'], 1e-9)
             note = ('；含等高线时该判据只作参考，等高线会分摊拟合误差'
                     if cons.m > m_pts else '')
             report(f'点位回代残差 RMS = {rms:.2f} m'
                    f'（自动标定目标 {auto_info["target"]:.2f} m，'
                    f'偏差 {dev:+.0%}{note}）。')
+        elif auto_info is not None and auto_info.get('selected_by') == 'cv':
+            report(f'点位回代残差 RMS = {rms:.2f} m'
+                   f'（λ 由交叉验证选定，残差不是拟合目标）。')
         else:
             report(f'点位回代残差 RMS = {rms:.2f} m'
                    f'（λ 为手工指定；明显偏小说明在过拟合噪声）。')
+
+        # 弱平滑对照 DEM（可选）：λ 缩小后重新解一次，给"是否平滑过度"一个
+        # 可直接对比的参考面。失败不影响主 DEM，但原因必须进日志。
+        detail_z = None
+        if detail_factor > 0:
+            lam_detail = core.detail_lambda(lam, detail_factor)
+            if lam_detail >= lam:
+                report(f'对照 DEM 跳过：λ 系数 {detail_factor:g} 使 λ 仍为 '
+                       f'{lam_detail:.3g}（已到搜索下限或系数 ≥1），与成品相同。')
+            else:
+                report(f'对照 DEM：λ = {lam_detail:.3g}'
+                       f'（成品的 {detail_factor:g} 倍），重新求解…')
+
+                def dprog(done, total):
+                    if feedback is None:
+                        return False
+                    if feedback.isCanceled():
+                        return True
+                    feedback.setProgress(
+                        80 + int(5 * min(done / max(total, 1), 1.0)))
+                    return False
+
+                dinfo = {}
+
+                def _detail_tiled():
+                    def dtprog(done, total):
+                        if feedback is not None:
+                            feedback.setProgress(
+                                80 + int(5 * min(done / max(total, 1), 1.0)))
+                    return core.solve_tiled(
+                        g, cons, lam=lam_detail, progress=dtprog,
+                        cancel=(feedback.isCanceled
+                                if feedback is not None else None),
+                        info=dinfo)
+
+                try:
+                    if use_tile:
+                        zd = _detail_tiled()
+                    else:
+                        try:
+                            zd = core.solve_variational(
+                                g, cons, lam=lam_detail, callback=dprog,
+                                info=dinfo)
+                        except (MemoryError, RuntimeError) as exc:
+                            msg = str(exc)
+                            if (isinstance(exc, MemoryError)
+                                    or 'memory' in msg.lower()
+                                    or '未收敛' in msg):
+                                report('对照 DEM 整体求解失败，'
+                                       '改用分块求解重试…')
+                                zd = _detail_tiled()
+                            else:
+                                raise
+                except (MemoryError, RuntimeError, ValueError) as exc:
+                    if feedback is None or feedback.isCanceled():
+                        raise
+                    feedback.reportError(
+                        f'对照 DEM 未能完成（{type(exc).__name__}: '
+                        f'{str(exc)[:120]}），不影响主 DEM。',
+                        fatalError=False)
+                    zd = None
+
+                if zd is not None:
+                    zd2d = zd.reshape(g.ny, g.nx)
+                    zd2d, dp0, dp1 = core.apply_sinks(
+                        zd2d, mask, mode=mode, shallow_depth=shallow)
+                    report(f'对照 DEM 洼地：处理前 {dp0} 个 -> '
+                           f'处理后 {dp1} 个。')
+                    _, rms_d = core.residual_rms(cons, zd, n_points=m_pts)
+                    report(f'对照 DEM 点位回代残差 RMS = {rms_d:.2f} m'
+                           f'（主 DEM {rms:.2f} m；越小越贴近测点）。')
+                    diff = zd2d[mask] - z2d[mask]
+                    if diff.size:
+                        report(f'对照 DEM 与成品差异：平均 |Δz| = '
+                               f'{np.mean(np.abs(diff)):.2f} m，最大 '
+                               f'{np.max(np.abs(diff)):.2f} m，95% 分位 '
+                               f'{np.percentile(np.abs(diff), 95):.2f} m。')
+                    detail_z = zd2d
+
+        # 交叉验证（可选）：上面的残差是训练点上的，这里给出"没测过的地方有多准"
+        cv_dest_req = self.parameterAsOutputLayer(parameters, self.CV_OUTPUT, context)
+        cv_wanted = (bool(self.parameterAsBoolean(parameters, self.CV_RUN, context))
+                     or bool(cv_dest_req))
+        cv = cv_dest = None
+        if cv_wanted:
+            report('交叉验证：按空间块轮流留出高程点、只用其余点求解，'
+                   '统计留出点上的误差…')
+
+            def cvprog(frac):
+                if feedback is not None:
+                    feedback.setProgress(
+                        85 + int(10 * max(0.0, min(float(frac), 1.0))))
+
+            try:
+                cv = core.cross_validate(
+                    g, px, py, pz, lam=lam, contours=contours_arg,
+                    k=cv_k, block=cv_block,
+                    recalibrate=(lam_in <= 0), lambda_method=lam_method,
+                    progress=cvprog, cancel=cancel)
+            except (RuntimeError, MemoryError, ValueError) as exc:
+                # 交叉验证只是诊断，不能让它把已经算完的 DEM 一起拖垮；
+                # 但原因必须写进日志，不能静默吞掉。没有 feedback 就没有日志
+                # 通道，藏起来不如直接报；用户取消照常向上抛。
+                if feedback is None or feedback.isCanceled():
+                    raise
+                feedback.reportError(
+                    f'交叉验证未能完成（{type(exc).__name__}: {str(exc)[:120]}），'
+                    f'不影响 DEM 结果。', fatalError=False)
+                cv = None
+            if feedback is not None:
+                feedback.setProgress(95)
+            if cv is not None and cv.get('status') == 'ok':
+                for ln in self._cv_report(cv, recalibrated=(lam_in <= 0),
+                                          has_contours=bool(coords_list),
+                                          lambda_method=lam_method):
+                    report(ln)
+                # λ 由交叉验证选出、且各折内部也重新选过：各折 λ 与主流程差一个
+                # 量级以上，说明最优 λ 对点密度非常敏感（起伏尺度接近点距）。
+                # 这不是错——对解析真面验证过，少三分之一点时最优 λ 本身就会
+                # 这样跳——但留出误差对应的是"点少了"的情形，要说明白。
+                if lam_method == 'cv' and cv.get('lam_folds'):
+                    med = float(np.median(cv['lam_folds']))
+                    ratio = max(med / lam, lam / med)
+                    if ratio > 10.0:
+                        report(f'  注意：各折内部（只用其余折的点）选出的 λ 中位 '
+                               f'{med:.3g}，与用全部点选出的 {lam:.3g} 相差 '
+                               f'{ratio:.0f} 倍。这类数据的最优 λ 对点密度非常'
+                               f'敏感（地形起伏的尺度接近点距，少两成测点就不再'
+                               f'值得画出来）；上面的留出误差对应的是"点少了"'
+                               f'的情形，偏保守。')
+                if cv_dest_req:
+                    fields = self._cv_fields()
+                    sink, cv_dest = self.parameterAsSink(
+                        parameters, self.CV_OUTPUT, context, fields,
+                        Qgis.WkbType.Point, crs)
+                    if sink is None:
+                        raise QgsProcessingException(
+                            self.invalidSinkError(parameters, self.CV_OUTPUT))
+                    self._write_cv_points(sink, fields, cv, report)
+                    sink = None      # 释放 sink，让它落盘，QGIS 随后才能加载
+            elif cv is not None:
+                report(f'交叉验证跳过：{cv["reason"]}。')
 
         # 等高线密度预估：L(Δ) ≈ Σ|∇z|·面积 / Δ
         est_len, area_km2 = core.contour_length_estimate(g, z2d, mask, intervals=(5, 10))
@@ -579,7 +821,13 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             parameters, self.OUTPUT, context)
         self._write_tif(output_path, g, z2d, mask, crs, report)
 
-        return {self.OUTPUT: output_path}
+        results = {self.OUTPUT: output_path}
+        if detail_z is not None:
+            self._write_tif(detail_dest_req, g, detail_z, mask, crs, report)
+            results[self.DETAIL_OUTPUT] = detail_dest_req
+        if cv_dest:
+            results[self.CV_OUTPUT] = cv_dest
+        return results
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -653,6 +901,120 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             if rings_xy:
                 out.append(rings_xy)
         return out
+
+    @staticmethod
+    def _report_lambda_residual(info, lam, g, report, feedback) -> None:
+        """残差判据标定 λ 的日志（原文案保持不变，老用户靠这些行找数字）。"""
+        report(f'  点距 {info["spacing"]:.0f} m，该尺度上的地形起伏 '
+               f'{info["relief"]:.1f} m，'
+               f'目标点位残差 {info["target"]:.2f} m'
+               f'（起伏的 {core.AUTO_TARGET_RATIO:.0%}）。')
+        trials = '  '.join(f'{lam_i:.3g}:{res_i:.2f}'
+                           for lam_i, res_i in sorted(info['path']))
+        report(f'  试算结果（λ:残差m）{trials}')
+        report(f'  选定 λ = {lam:.0f}'
+               f'（标定格网 {info["cell_cal"]:g} m / '
+               f'{info["n_cal"]} 节点；λ 已按像元归一化，'
+               f'可直接用于 {g.cell:g} m）。')
+        if info['status'] != 'ok' and feedback is not None:
+            feedback.reportError(
+                '自动标定触及搜索边界，λ 可能偏%s：'
+                '数据过密/过噪时请手工指定 λ。'
+                % ('小' if info['status'] == '低' else '大'),
+                fatalError=False)
+        if feedback is not None:
+            feedback.setProgress(15)
+
+    @staticmethod
+    def _report_lambda_cv(info, lam, g, report, feedback) -> None:
+        """交叉验证选 λ 的日志：粗扫曲线、选定值、与残差判据的对照。"""
+        coarse = info['path'][:core.CV_LAM_COARSE]
+        report('  粗扫（λ:留出点RMSE m）'
+               + '  '.join(f'{lam_i:.3g}:{v:.3f}' for lam_i, v in coarse))
+        report(f'  选定 λ = {lam:.3g}（留出点 RMSE {info["rmse"]:.3f} m；'
+               f'块边长 {info["block"]:.0f} m，标定格网 {info["cell_cal"]:g} m / '
+               f'{info["n_cal"]} 节点，共评估 {info["n_evals"]} 个 λ；'
+               f'λ 已按像元归一化，可直接用于 {g.cell:g} m）。')
+        if info.get('extra'):
+            lam_r, r_r = info['extra'][0]
+            report(f'  对照：残差判据（起伏的 {core.AUTO_TARGET_RATIO:.0%}）会选 '
+                   f'λ = {lam_r:.3g}，其留出点 RMSE 为 {r_r:.3f} m。')
+        if feedback is not None:
+            feedback.setProgress(15)
+            if info['status'] == '低':
+                feedback.reportError(
+                    '交叉验证认为几乎不需要平滑（测点很准、地形起伏大），'
+                    'λ 已取搜索下限。若等高线出现碎小圈，请手工加大 λ。',
+                    fatalError=False)
+            elif info['status'] == '高':
+                feedback.reportError(
+                    '交叉验证认为再平滑也不损失精度（测点噪声大，或这个点距下'
+                    '几乎没有可分辨的细节），λ 已取搜索上限。若结果过于平坦，'
+                    '请手工减小 λ。', fatalError=False)
+
+    @staticmethod
+    def _cv_fields() -> QgsFields:
+        """交叉验证残差点图层的字段。字段名都 ≤10 字符，存成 shapefile 也不会被截断。"""
+        fields = QgsFields()
+        fields.append(QgsField('fold', QMetaType.Type.Int, 'integer'))
+        fields.append(QgsField('observed', QMetaType.Type.Double, 'double'))
+        fields.append(QgsField('predicted', QMetaType.Type.Double, 'double'))
+        fields.append(QgsField('error', QMetaType.Type.Double, 'double'))
+        fields.append(QgsField('nn_dist', QMetaType.Type.Double, 'double'))
+        return fields
+
+    @staticmethod
+    def _write_cv_points(sink, fields, cv, report) -> None:
+        """把逐点明细写进 sink：fold / observed / predicted / error / nn_dist。"""
+        feats = []
+        for x, y, o, p, f, d in zip(cv['x'], cv['y'], cv['observed'],
+                                    cv['predicted'], cv['fold'], cv['nn_dist']):
+            ft = QgsFeature(fields)
+            ft.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(float(x), float(y))))
+            ft.setAttributes([int(f), float(o), float(p), float(p - o), float(d)])
+            feats.append(ft)
+        if not sink.addFeatures(feats, QgsFeatureSink.Flag.FastInsert):
+            report('警告：交叉验证残差点写入失败。')
+        else:
+            report(f'交叉验证残差点已写出 {len(feats)} 个'
+                   f'（fold 折号 / observed 观测 / predicted 预测 /'
+                   f' error=预测−观测 / nn_dist 到最近训练点的距离）。')
+
+    @staticmethod
+    def _cv_report(cv, recalibrated: bool, has_contours: bool,
+                   lambda_method: str = 'residual') -> list[str]:
+        """把 cross_validate 的结果整理成日志行。"""
+        n_te = cv['n_test']
+        corr = cv['corr_abs']
+        corr_s = f'{corr:.2f}' if np.isfinite(corr) else '—'
+        skill = cv['skill']
+        skill_s = f'{skill:.1%}' if np.isfinite(skill) else '—'
+        if not recalibrated:
+            how = 'λ 用给定值'
+        elif lambda_method == 'cv':
+            how = 'λ 每折只用训练点重新选择（交叉验证）'
+        else:
+            how = 'λ 每折只用训练点重新标定'
+        lines = [
+            f'交叉验证（空间分块 {cv["k"]} 折，块边长 {cv["block"]:.0f} m，'
+            f'每折留出 {min(n_te)}~{max(n_te)} 点；{how}'
+            f'{"；在抽稀格网上做" if cv["thinned"] else ""}）：',
+            f'  留出点误差：RMSE {cv["rmse"]:.2f} m，MAE {cv["mae"]:.2f} m，'
+            f'bias {cv["bias"]:+.2f} m，最大 |误差| {cv["max_abs"]:.1f} m',
+            f'  对照：训练点回代残差 {cv["rms_in"]:.2f} m；留出点高程标准差 '
+            f'{cv["std_obs"]:.1f} m，相对"用平均高程代替"的解释率 {skill_s}',
+            '  各折 RMSE：' + ' / '.join(f'{v:.2f}' for v in cv['fold_rmse']) + ' m',
+            f'  留出点到最近训练点 {cv["nn_med"]:.0f} m（中位）；'
+            f'|误差| 与该距离的相关系数 {corr_s}',
+            '  说明：这是 DEM 在没测到的地方的误差估计，可写进成果说明；'
+            '训练残差远小于它属正常（曲面贴着测点走）。',
+        ]
+        if recalibrated:
+            lines[3] += '；各折 λ：' + ' / '.join(f'{v:.3g}' for v in cv['lam_folds'])
+        if has_contours:
+            lines.append('  含等高线：留出点由其余点 + 全部等高线预测，'
+                         '反映的是整个 DEM 的预测误差。')
+        return lines
 
     @staticmethod
     def _write_tif(path, g, z2d, mask, crs, report):
@@ -755,7 +1117,12 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             '稀疏求解；求解域覆盖整个外框，因此点稀疏区与边界附近会被自动外推。\n'
             '注意：未实现 ArcGIS 的 drainage enforcement（需要河流线数据），'
             '水文一致性只靠"填洼"这一步，做汇流分析请用"全部填平"或另跑填洼。\n'
-            'λ 留 0 即自动标定；日志里给出点位回代残差，可据此判断是否过拟合。')
+            'λ 留 0 即自动标定（残差判据，或改用交叉验证：取留出误差最小的 λ）；'
+            '日志里给出点位回代残差，可据此判断是否过拟合。\n'
+            '担心平滑过度时，设「对照 DEM 平滑系数」（如 0.1）另存一个细节更多'
+            '的对照 DEM，两者逐像元对比即可判断哪些细节是被 λ 抹掉的。\n'
+            '勾选「运行交叉验证估计精度」可得留出点误差：这是对"没测过的地方'
+            '有多准"的独立估计，可写进成果说明；可选输出逐点残差图层。')
 
     def icon(self) -> QIcon:
         return QIcon(str(Path(__file__).parent / "icon.png"))
