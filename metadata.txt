@@ -23,8 +23,8 @@ about=水环工具箱（Water & Environment Toolbox）｜面向水文、水资�
     · 已知差异：未实现 drainage enforcement（河流线约束、伪洼地消除），输入仅支持点、等高线、边界三类；需要水文一致性请选「全部填平」或另跑填洼。
     · Known limits: No drainage enforcement (stream-line constraints / sink removal); inputs limited to points, contours and a boundary.
     · 算法 ID：topo_tools:topo_to_raster
-    版本 0.8.0 ｜ 作者 张浩然 ｜ GPL-2.0
-version=0.8.0
+    版本 0.8.1 ｜ 作者 张浩然 ｜ GPL-2.0
+version=0.8.1
 author=张浩然
 email=120571814@qq.com
 
@@ -36,7 +36,8 @@ license=GNU GPL v2
 # Recommended items:
 
 hasProcessingProvider=yes
-changelog=0.8.0 地形转栅格新增两项交叉验证能力。① 精度报告（可选）：按空间块轮流留出高程点、只用其余点求解，给出 DEM 在没测过的地方的误差估计（RMSE/MAE/bias/解释率），可选输出逐点残差点图层。② λ 自动标定新增「交叉验证」方法：对候选 λ 各做一次空间分块 K 折，取留出误差最小者；实测光滑或高噪声数据上对真值 RMSE 最多比残差判据低六成，地形粗糙且测点准时持平；选 λ 失败自动回退残差判据。新增 7 个参数（LAM_METHOD 紧随 λ，其余追加在末尾），原 12 个参数键、枚举顺序与算法 ID 不变，旧模型不受影响。另修复插件被 QGIS 卸载后重新加载时报「attempted relative import with no known parent package」的问题（去掉模板遗留的 sys.path 注入）。③ 新增「弱平滑对照 DEM」：设一个 0~1 的 λ 系数即可另存细节更多的对照面，用来判断平滑是否过度；默认关闭，不影响旧模型。
+changelog=0.8.1 更换插件图标：水滴轮廓内嵌等高线（外蓝内绿，同形两圈），16px 起可辨；矢量源与 16~256 全套尺寸见 assets/logo。无功能改动。
+        0.8.0 地形转栅格新增两项交叉验证能力。① 精度报告（可选）：按空间块轮流留出高程点、只用其余点求解，给出 DEM 在没测过的地方的误差估计（RMSE/MAE/bias/解释率），可选输出逐点残差点图层。② λ 自动标定新增「交叉验证」方法：对候选 λ 各做一次空间分块 K 折，取留出误差最小者；实测光滑或高噪声数据上对真值 RMSE 最多比残差判据低六成，地形粗糙且测点准时持平；选 λ 失败自动回退残差判据。新增 7 个参数（LAM_METHOD 紧随 λ，其余追加在末尾），原 12 个参数键、枚举顺序与算法 ID 不变，旧模型不受影响。另修复插件被 QGIS 卸载后重新加载时报「attempted relative import with no known parent package」的问题（去掉模板遗留的 sys.path 注入）。③ 新增「弱平滑对照 DEM」：设一个 0~1 的 λ 系数即可另存细节更多的对照面，用来判断平滑是否过度；默认关闭，不影响旧模型。
         0.7.2 Qt6 兼容：枚举改用作用域写法（SourceType/DataType/Type），清理未用导入、检查 addParameter/transform/addProvider 返回值，发布包不再包含 help/source。
         0.7.1 修复插件库安全扫描拦截的 4 处 try/except 空处理（Bandit B110/B112）：直接法与 ILU 失败的原因记入求解信息、诊断步骤跳过时打印原因、坐标系轴顺序改用 getattr 判断替代异常吞掉。算法与输出不变。
         0.7.0 插件更名为「水环工具箱」，由单一工具改为工具箱形态：新增工具注册表 toolbox.py 与文档生成脚本，工具清单在 metadata / README / help 三处自动同步；provider 显示名与 longName 改为中英双语。算法 ID（topo_tools:topo_to_raster）、12 个参数键与枚举顺序均未变动，0.6.0 建立的模型可直接复用。

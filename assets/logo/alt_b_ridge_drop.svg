@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- B2：山脊 + 悬垂水滴（尖朝上，读作水滴而非定位针） -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128 38 C128 38 164 72 164 92 A36 36 0 0 1 92 92 C92 72 128 38 128 38 Z"
+          fill="#2E7EC2"/>
+    <path d="M24 214 L78 156 L128 200 L178 156 L232 214"
+          fill="none" stroke="#2F9E5F" stroke-width="16"/>
+  </g>
+</svg>

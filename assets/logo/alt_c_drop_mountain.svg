@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- C2：水滴里的山（山体放大居中，保证 24px 仍有突起） -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128 30 C128 30 200 106 200 152 A72 72 0 0 1 56 152 C56 106 128 30 128 30 Z"
+          fill="none" stroke="#2E7EC2" stroke-width="16"/>
+    <path d="M72 184 L104 134 L128 160 L156 124 L188 184 Z"
+          fill="#2F9E5F"/>
+  </g>
+</svg>

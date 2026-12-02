@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- A2：同心水滴（外圈=等高线相邻两条，内圈=水）；线宽分主次 -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128 30 C128 30 200 106 200 152 A72 72 0 0 1 56 152 C56 106 128 30 128 30 Z"
+          stroke="#2E7EC2" stroke-width="18"/>
+    <path d="M128 96 C128 96 161 128 161 152 A33 33 0 0 1 95 152 C95 128 128 96 128 96 Z"
+          stroke="#2F9E5F" stroke-width="13"/>
+  </g>
+</svg>

@@ -22,7 +22,7 @@ DIST = ROOT / 'dist'
 NAME = ROOT.name
 
 EXCLUDE_DIRS = {
-    'dist', 'test', 'tools', '__pycache__', '.git', '.idea',
+    'dist', 'test', 'tools', 'assets', '__pycache__', '.git', '.idea',
     # 本地跑 lint / pytest 留下的缓存，绝不能进发布包
     '.ruff_cache', '.pytest_cache', '.mypy_cache',
 }
