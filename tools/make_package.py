@@ -23,8 +23,8 @@ NAME = ROOT.name
 
 EXCLUDE_DIRS = {
     'dist', 'test', 'tools', 'assets', '__pycache__', '.git', '.idea',
-    # 本地跑 lint / pytest 留下的缓存，绝不能进发布包
-    '.ruff_cache', '.pytest_cache', '.mypy_cache',
+    # 本地跑 lint / pytest / QGIS 留下的缓存与设置，绝不能进发布包
+    '.ruff_cache', '.pytest_cache', '.mypy_cache', '.qgis-settings',
 }
 EXCLUDE_FILES = {
     'Makefile', 'pb_tool.cfg', 'pyproject.toml', 'mypy.ini',

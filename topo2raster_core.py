@@ -109,14 +109,18 @@ def cell_for_nodes(area: float, max_nodes: float) -> float:
 
 
 def auto_cell(px, py, area: float, target_pixels: float = AUTO_PIXELS,
-              n_probe_min: int = 2) -> float | None:
-    """自动像元：按面积与点距各算一个候选，取更细的那个。
+              n_probe_min: int = 2, spacing: float | None = None
+              ) -> float | None:
+    """自动像元：按面积与数据间距各算一个候选，取更细的那个。
 
     - 按面积：√(面积 / target_pixels) —— 控制出图规模，保证不"一块一块的"；
-    - 按点距：最近邻间距（60 分位）的一半 —— 点密时别浪费数据。
-    点数 < n_probe_min 时没有点距可言，只用面积候选。
+    - 按数据间距：最近邻点距（60 分位）的一半 —— 点密时别浪费数据。
+    没有点或点数 < n_probe_min 时，可用 spacing 显式给出数据间距
+    （纯等高线场景传等高线间距），否则只用面积候选。
     """
     cell_area = cell_for_nodes(area, target_pixels)
+    if spacing is not None and np.isfinite(spacing) and spacing > 0:
+        return min(cell_area, max(float(spacing) * 0.5, 1e-3))
     pts = np.column_stack([np.asarray(px, float).ravel(),
                            np.asarray(py, float).ravel()])
     if pts.shape[0] < n_probe_min:
@@ -928,20 +932,77 @@ def data_spacing_scale(px, py, pz, q: float = 60.0) -> tuple[float, float]:
     return D, S
 
 
+def contour_spacing_scale(line_coords, line_z) -> tuple[float, float]:
+    """返回等高线的 (线间距 D, 等高距 S)。
+
+    纯等高线输入没有高程点，不能再用点距/点间起伏标定。这里用两个几何量：
+
+    - D ≈ 等高线覆盖范围面积 / 等高线总长。对一组平行等高线，这个式子
+      恰好等于线间距（面积 = 间距 × 总长）；对闭合等高线会偏小一些，
+      只会让自动像元更细，不会漏掉信息。
+    - S = 相邻高程级别之差的中位数（等高距）。只有一个高程级别时无法
+      从数据推断起伏，返回 1.0，仅用于让 λ 标定有个正的参考量。
+    """
+    lengths = []
+    xs, ys = [], []
+    for coords in line_coords:
+        seg = np.asarray(coords, float)
+        if seg.ndim != 2 or seg.shape[0] < 2:
+            continue
+        d = np.hypot(np.diff(seg[:, 0]), np.diff(seg[:, 1]))
+        lengths.append(float(d.sum()))
+        xs.append(seg[:, 0])
+        ys.append(seg[:, 1])
+    total = float(np.sum(lengths)) if lengths else 0.0
+    if total <= 0 or not xs:
+        return 1.0, 1.0
+
+    x = np.concatenate(xs)
+    y = np.concatenate(ys)
+    area = float((x.max() - x.min()) * (y.max() - y.min()))
+    spacing = area / total if area > 0 else 1.0
+
+    levels = np.unique(np.asarray(line_z, float))
+    levels = levels[np.isfinite(levels)]
+    if levels.size >= 2:
+        interval = float(np.median(np.diff(levels)))
+    else:
+        interval = 1.0
+    return max(spacing, 1e-6), max(interval, 1e-6)
+
+
 def auto_lambda(bounds, cell: float, px, py, pz, margin: float = 100.0,
                 n_max_cal: int = CAL_NODES, iters: int = AUTO_LAM_ITERS,
-                progress=None) -> tuple[float, dict]:
+                progress=None,
+                contours: tuple[list, np.ndarray, float] | None = None
+                ) -> tuple[float, dict]:
     """自动标定 λ（残差判据）。返回 (λ, 说明字典)。
 
     progress(frac) 可用于刷新进度；frac 在 0~1 之间。
+
+    contours=(线坐标列表, 高程数组, 权重) 且没有高程点时，改用等高线
+    标定：目标沿线残差 = 10% 等高距，线间距用 contour_spacing_scale 估计。
     """
     minx, miny, maxx, maxy = bounds
-    D, S = data_spacing_scale(px, py, pz)
+    use_contours = contours is not None and np.asarray(px).ravel().size == 0
+    if use_contours:
+        coords_list, line_z, cweight = contours
+        D, S = contour_spacing_scale(coords_list, line_z)
+        basis = 'contours'
+    else:
+        D, S = data_spacing_scale(px, py, pz)
+        basis = 'points'
     target = AUTO_TARGET_RATIO * S
 
     g_cal = _calibration_grid(bounds, cell, margin, n_max_cal)
 
-    cons = points_to_constraints(g_cal, px, py, pz, weight=1.0)
+    if use_contours:
+        cons = contours_to_constraints(
+            g_cal, coords_list, np.asarray(line_z, float), weight=cweight)
+        if cons.m == 0:
+            raise ValueError('等高线没有落在标定格网内，无法自动标定 λ。')
+    else:
+        cons = points_to_constraints(g_cal, px, py, pz, weight=1.0)
     A = sp.csr_matrix((cons.vals, (cons.rows, cons.cols)),
                       shape=(cons.m, g_cal.n))
 
@@ -988,6 +1049,7 @@ def auto_lambda(bounds, cell: float, px, py, pz, margin: float = 100.0,
         'relief': S,
         'target': float(target),
         'status': status,
+        'basis': basis,
         'cell_cal': float(g_cal.cell),
         'n_cal': int(g_cal.n),
         'path': path,
@@ -1008,7 +1070,9 @@ def resolve_lambda(lam_in: float, bounds, cell: float, px, py, pz,
       'residual'  残差判据（auto_lambda）
       'cv'        交叉验证选 λ（select_lambda_cv；k/block/n_max_cal 为其折数、
                   块边长与标定格网节点预算）
-    点数少于 min_points 时用 DEFAULT_LAMBDA（info['status'] = 'insufficient'）。
+    点数少于 min_points 且没有等高线时用 DEFAULT_LAMBDA
+    （info['status'] = 'insufficient'）。只有等高线时用线间距/等高距标定，
+    交叉验证选 λ 自动退回残差判据。
     λ_实效 = λ·(像元/REF_CELL)²，与像元大小无关。
 
     info['method'] 是请求的方法，info['selected_by'] 是实际产出 λ 的方法
@@ -1025,30 +1089,49 @@ def resolve_lambda(lam_in: float, bounds, cell: float, px, py, pz,
     fallback_reason = None
     if lam_in > 0:
         return lam_in, eff(lam_in), None
-    if len(np.asarray(px).ravel()) < min_points:
+    n_pts = int(np.asarray(px).ravel().size)
+    has_contours = contours is not None and len(contours[0]) > 0
+    if n_pts < min_points and not has_contours:
         return DEFAULT_LAMBDA, eff(DEFAULT_LAMBDA), {
             'status': 'insufficient', 'method': method, 'selected_by': 'default'}
     if method == 'cv':
-        try:
-            lam, info = select_lambda_cv(
-                bounds, cell, px, py, pz, contours=contours,
-                k=CV_FOLDS_DEFAULT if k is None else int(k), block=block,
-                n_max_cal=n_max_cal, extra_lams=extra_lams, progress=progress,
-                cancel=cancel)
-        except (RuntimeError, MemoryError, ValueError) as exc:
-            if cancel is not None and cancel():
-                raise
-            lam, info = None, {'status': 'fallback',
-                               'reason': f'{type(exc).__name__}: {str(exc)[:100]}'}
-        if lam is not None:
-            info['method'] = 'cv'
-            info['selected_by'] = 'cv'
-            return float(lam), eff(lam), info
-        fallback_reason = info['reason']
-    lam, info = auto_lambda(bounds, cell, px, py, pz,
-                            margin=margin, progress=progress)
+        if n_pts < min_points:
+            # 纯等高线（或点太少）没有可留出的高程点，交叉验证选 λ 不适用；
+            # 退回残差判据，用等高线自身的线间距/等高距标定。
+            fallback_reason = '纯等高线输入没有可留出的高程点'
+        else:
+            try:
+                lam, info = select_lambda_cv(
+                    bounds, cell, px, py, pz, contours=contours,
+                    k=CV_FOLDS_DEFAULT if k is None else int(k), block=block,
+                    n_max_cal=n_max_cal, extra_lams=extra_lams, progress=progress,
+                    cancel=cancel)
+            except (RuntimeError, MemoryError, ValueError) as exc:
+                if cancel is not None and cancel():
+                    raise
+                lam, info = None, {
+                    'status': 'fallback',
+                    'reason': f'{type(exc).__name__}: {str(exc)[:100]}'}
+            if lam is not None:
+                info['method'] = 'cv'
+                info['selected_by'] = 'cv'
+                return float(lam), eff(lam), info
+            fallback_reason = info['reason']
+    try:
+        lam, info = auto_lambda(
+            bounds, cell, px, py, pz, margin=margin, progress=progress,
+            contours=(contours if n_pts < min_points else None))
+    except (RuntimeError, MemoryError, ValueError) as exc:
+        if n_pts >= min_points:
+            raise
+        # 纯等高线标定失败也不该让 DEM 算不出来：退回默认 λ 并说明原因。
+        lam = DEFAULT_LAMBDA
+        info = {'status': 'fallback',
+                'reason': f'{type(exc).__name__}: {str(exc)[:100]}',
+                'selected_by': 'default'}
     info['method'] = method
-    info['selected_by'] = 'residual'
+    if info.get('selected_by') != 'default':
+        info['selected_by'] = 'residual'
     if fallback_reason is not None:
         info['fallback_reason'] = fallback_reason
     return lam, eff(lam), info

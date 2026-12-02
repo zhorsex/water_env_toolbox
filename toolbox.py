@@ -77,21 +77,22 @@ TOOLS: tuple[ToolInfo, ...] = (
         alg_id='topo_to_raster',
         name_zh='地形转栅格',
         name_en='Topo to Raster',
-        brief_zh='点+等高线→连续 DEM，ANUDEM 内核',
+        brief_zh='点或等高线→连续 DEM，ANUDEM 内核',
         summary_zh=(
-            '由高程点（可选等高线、边界多边形）生成连续 DEM。'
-            '内核与 ArcGIS「地形转栅格」（ANUDEM）一致：数据保真 + 薄板曲率惩罚，'
-            '规则格网有限差分、稀疏求解；λ 与像元自动标定，'
-            '点稀疏区与边界外侧自动外推，可填浅洼；支持交叉验证。'
+            '由高程点或等高线（可加边界）生成连续 DEM，两者至少一项；'
+            'ANUDEM 变分内核，λ 与像元自动标定，稀疏区自动外推、可填浅洼，'
+            '支持交叉验证。'
         ),
         summary_en=(
-            'Builds a continuous DEM from spot heights, optionally with contour '
-            'lines and a boundary polygon. Same variational kernel as ArcGIS '
-            'Topo to Raster (ANUDEM): data fidelity plus a thin-plate curvature '
-            'penalty, finite differences on a regular grid, sparse solver. '
-            'Lambda and cell size are calibrated automatically; sparse areas and '
-            'zones outside the boundary are extrapolated; shallow sinks can be '
-            'filled. Accuracy can be estimated by spatial cross-validation.'
+            'Builds a continuous DEM from spot heights or contour lines '
+            '(optionally with a boundary polygon); at least one input is '
+            'required, and contours alone are supported. Same variational '
+            'kernel as ArcGIS Topo to Raster (ANUDEM): data fidelity plus a '
+            'thin-plate curvature penalty, finite differences on a regular '
+            'grid, sparse solver. Lambda and cell size are calibrated '
+            'automatically; sparse areas and zones outside the boundary are '
+            'extrapolated; shallow sinks can be filled. Accuracy can be '
+            'estimated by spatial cross-validation.'
         ),
         limits_zh=(
             '未实现 drainage enforcement（河流线约束、伪洼地消除），'

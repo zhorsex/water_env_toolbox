@@ -48,4 +48,4 @@ def test_package_includes_init_and_excludes_caches():
     assert "__init__.py" in rels
     assert "metadata.txt" in rels
     assert not [r for r in rels if "__pycache__" in r or ".ruff_cache" in r
-                or ".pytest_cache" in r], rels
+                or ".pytest_cache" in r or ".qgis-settings" in r], rels

@@ -116,20 +116,26 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
     def initAlgorithm(
         self, configuration: dict[str | None, Any] | None = None
     ) -> None:
-        self._add(
-            QgsProcessingParameterFeatureSource(
-                self.POINTS, self.tr('高程点图层'),
-                [QgsProcessing.SourceType.TypeVectorPoint]))
+        points = QgsProcessingParameterFeatureSource(
+            self.POINTS, self.tr('高程点图层（可选）'),
+            [QgsProcessing.SourceType.TypeVectorPoint], optional=True)
+        points.setHelp(self.tr(
+            '与等高线图层至少提供一项。只给等高线时，DEM 由等高线约束'
+            '与曲率最小化插值生成，高程点可以完全留空。'))
+        self._add(points)
 
         elev_param = QgsProcessingParameterField(
             self.ELEV_FIELD, self.tr('高程字段'),
             parentLayerParameterName=self.POINTS,
             # 不限制 Numeric：文本型字段（如 "1245.855000000000018"）也能正确解析，
             # 限制成 Numeric 反而会让这类字段在下拉框里根本选不到。
-            type=QgsProcessingParameterField.DataType.Any)
+            type=QgsProcessingParameterField.DataType.Any,
+            # 纯等高线模式下没有点图层，这个字段必须允许为空
+            optional=True)
         elev_param.setHelp(self.tr(
             '数值或文本字段均可。文本里的千分位、逗号小数点也能识别；'
-            '无法解析为数字的要素会被跳过并在日志里报告条数。'))
+            '无法解析为数字的要素会被跳过并在日志里报告条数。'
+            '只使用等高线时本项留空。'))
         self._add(elev_param)
 
         contour = QgsProcessingParameterFeatureSource(
@@ -291,49 +297,79 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
 
     def _run(self, parameters, context, feedback, report):
         pts_src = self.parameterAsSource(parameters, self.POINTS, context)
-        if pts_src is None:
-            raise QgsProcessingException(
-                self.invalidSourceError(parameters, self.POINTS))
         elev_field = self.parameterAsString(parameters, self.ELEV_FIELD, context)
-        crs = pts_src.sourceCrs()      # 以点图层为准，其余图层必要时重投影过来
+        contour_src = self.parameterAsSource(parameters, self.CONTOURS, context)
+        contour_field = self.parameterAsString(parameters, self.CONTOUR_FIELD, context)
+        boundary_layer = self.parameterAsVectorLayer(parameters, self.BOUNDARY, context)
+
+        if pts_src is None and contour_src is None:
+            raise QgsProcessingException(
+                '请至少提供「高程点图层」或「等高线图层」中的一项；'
+                '两者都为空时没有数据可用于生成 DEM。')
 
         px, py, pz = [], [], []
         n_bad = 0
-        for f in pts_src.getFeatures():
-            if feedback is not None and feedback.isCanceled():
-                return {}
-            geom = f.geometry()
-            if geom is None or geom.isEmpty():
-                continue
-            pt = geom.asPoint()
-            zv = self._to_elevation(f[elev_field])
-            if zv is None:
-                n_bad += 1
-                continue
-            # 高程全程用 float64，不做任何取整
-            px.append(pt.x())
-            py.append(pt.y())
-            pz.append(zv)
-        if not px:
-            raise QgsProcessingException(
-                f'图层里没有可用的高程值（字段 {elev_field} 为空或无法解析为数值）。')
+        if pts_src is not None:
+            if not elev_field:
+                raise QgsProcessingException(
+                    '已选择高程点图层，但没有选择「高程字段」。'
+                    '只使用等高线时请把高程点图层留空。')
+            for f in pts_src.getFeatures():
+                if feedback is not None and feedback.isCanceled():
+                    return {}
+                geom = f.geometry()
+                if geom is None or geom.isEmpty():
+                    continue
+                pt = geom.asPoint()
+                zv = self._to_elevation(f[elev_field])
+                if zv is None:
+                    n_bad += 1
+                    continue
+                # 高程全程用 float64，不做任何取整
+                px.append(pt.x())
+                py.append(pt.y())
+                pz.append(zv)
         px = np.asarray(px, dtype=np.float64)
         py = np.asarray(py, dtype=np.float64)
         pz = np.asarray(pz, dtype=np.float64)
         if n_bad:
             report(f'提示：{n_bad} 个点的高程缺失或无法解析为数值，已跳过。')
-        report(f'读入 {len(px)} 个高程点，高程 {pz.min():.3f}~{pz.max():.3f} m（float64，未取整）。')
+        if px.size:
+            report(f'读入 {len(px)} 个高程点，高程 {pz.min():.3f}~{pz.max():.3f} m'
+                   f'（float64，未取整）。')
+        elif pts_src is not None:
+            report('高程点图层里没有可用的高程值，将只使用等高线生成 DEM。')
+        else:
+            report('未提供高程点图层，将只使用等高线生成 DEM。')
+
+        # 坐标系基准：优先高程点，其次等高线，最后边界。纯等高线输入时
+        # 不再假设存在点图层，否则整条流程会在取 sourceCrs() 时断掉。
+        source_crss = []
+        if pts_src is not None:
+            source_crss.append(pts_src.sourceCrs())
+        if contour_src is not None:
+            source_crss.append(contour_src.sourceCrs())
+        if boundary_layer is not None:
+            source_crss.append(boundary_layer.crs())
+        crs = next((c for c in source_crss
+                    if c is not None and c.isValid()), None)
+        if crs is None:
+            # 全都没有有效 CRS：保留第一个非空对象，写出时不带投影并提示
+            crs = next((c for c in source_crss if c is not None), None)
 
         # 等高线（可选）
         coords_list, z_list = [], []
-        contour_src = self.parameterAsSource(parameters, self.CONTOURS, context)
-        contour_field = self.parameterAsString(parameters, self.CONTOUR_FIELD, context)
+        if contour_src is not None and not contour_field:
+            if not px.size:
+                raise QgsProcessingException(
+                    '已选择等高线图层，但没有选择「等高线高程字段」。')
+            report('已选择等高线图层但未指定高程字段，本次忽略等高线。')
         if contour_src is not None and contour_field:
-            # 坐标系不一致时自动重投影到点图层的坐标系；否则等高线坐标
+            # 坐标系不一致时自动重投影到基准坐标系；否则等高线坐标
             # 会整体错位，结果看起来"很正常"但完全是错的。
             ct = self._crs_transform(contour_src.sourceCrs(), crs, context)
             if ct is not None:
-                report('等高线图层坐标系与高程点不同，已自动重投影到点图层坐标系。')
+                report('等高线图层坐标系与基准不同，已自动重投影。')
             skipped = 0
             for f in contour_src.getFeatures():
                 if feedback is not None and feedback.isCanceled():
@@ -362,13 +398,17 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                 report(f'提示：{skipped} 条等高线缺少 {contour_field} 值，已跳过。')
             report(f'读入 {len(coords_list)} 段等高线。')
 
+        if not px.size and not coords_list:
+            raise QgsProcessingException(
+                '没有可用的高程点或等高线，无法生成 DEM。'
+                '请检查图层内容、高程字段与「等高线高程字段」设置。')
+
         # 边界（可选）
         boundary_geom = None
-        boundary_layer = self.parameterAsVectorLayer(parameters, self.BOUNDARY, context)
         if boundary_layer is not None:
             bt = self._crs_transform(boundary_layer.crs(), crs, context)
             if bt is not None:
-                report('边界图层坐标系与高程点不同，已自动重投影到点图层坐标系。')
+                report('边界图层坐标系与基准不同，已自动重投影。')
             for f in boundary_layer.getFeatures():
                 g = f.geometry()
                 if g is None or g.isEmpty():
@@ -387,21 +427,40 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                 ext.xMaximum(), ext.yMaximum()
             report('计算范围取自边界多边形。')
         else:
-            minx, miny = float(px.min()), float(py.min())
-            maxx, maxy = float(px.max()), float(py.max())
-            report('未提供边界：按高程点范围外扩 margin 出图。')
+            if px.size:
+                minx, miny = float(px.min()), float(py.min())
+                maxx, maxy = float(px.max()), float(py.max())
+                report('未提供边界：按高程点范围外扩 margin 出图。')
+            else:
+                all_xy = np.vstack(coords_list)
+                minx, miny = (float(all_xy[:, 0].min()),
+                              float(all_xy[:, 1].min()))
+                maxx, maxy = (float(all_xy[:, 0].max()),
+                              float(all_xy[:, 1].max()))
+                report('未提供边界与高程点：按等高线范围外扩 margin 出图。')
 
         margin = float(self.parameterAsDouble(parameters, self.MARGIN, context))
 
         # 像元大小：0 = 自动。
-        # 自动 = min(按面积的目标像元数, 点距/2)，再受节点预算约束：
-        # 前者保证出图规模合理（不出现大块方格），后者在点密时跟着细化。
+        # 自动 = min(按面积的目标像元数, 数据间距/2)，再受节点预算约束：
+        # 前者保证出图规模合理（不出现大块方格），后者在数据密时跟着细化。
         cell_req = float(self.parameterAsDouble(parameters, self.CELL, context))
         span = ((maxx - minx) + 2.0 * margin, (maxy - miny) + 2.0 * margin)
         area = max(span[0], 1e-9) * max(span[1], 1e-9)
         area_km2 = area / 1e6
 
-        cell_data = core.auto_cell(px, py, area)
+        if px.size >= 2:
+            cell_data = core.auto_cell(px, py, area)
+            cell_basis = '点距'
+        elif coords_list:
+            spacing, _ = core.contour_spacing_scale(coords_list,
+                                                    np.asarray(z_list))
+            cell_data = core.auto_cell(np.empty(0), np.empty(0), area,
+                                       spacing=spacing)
+            cell_basis = '等高线间距'
+        else:
+            cell_data = core.cell_for_nodes(area, core.AUTO_PIXELS)
+            cell_basis = '面积'
         cell_area = core.cell_for_nodes(area, core.AUTO_PIXELS)
         budget_cell = core.cell_for_nodes(area, self.AUTO_MAX_NODES)
         if cell_req <= 0:
@@ -412,7 +471,7 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                        f'{self.AUTO_MAX_NODES // 1000} 千节点，已放粗'
                        f'（约 {n_px / 1e4:.1f} 万像元）。')
             elif cell_data < cell_area * 0.95:
-                report(f'自动像元 = {cell:.1f}：点距一半更细（面积口径 '
+                report(f'自动像元 = {cell:.1f}：{cell_basis}一半更细（面积口径 '
                        f'{cell_area:.1f}），区域 {area_km2:.2f} km²，'
                        f'约 {n_px / 1e4:.2f} 万像元。')
             else:
@@ -439,12 +498,15 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
 
         g = core.build_grid(minx, miny, maxx, maxy, cell, margin)
         report(f'格网 {g.nx}×{g.ny} = {g.n} 节点，像元 {g.cell:g}。')
-        if len(px) < 20:
+        if px.size and px.size < 20:
             if feedback is not None:
                 feedback.reportError(
                     f'只有 {len(px)} 个高程点，插值结果的可靠性有限（点距远大于'
                     f'像元时，DEM 主要由平滑项决定）。建议补充测点或增大像元。',
                     fatalError=False)
+        elif not px.size:
+            report('纯等高线模式：等高线之间由曲率最小化插值，'
+                   '坡面形状由平滑项决定。')
 
         # λ：0 = 自动标定（先试算出合适的值，再用它生成栅格）。
         # 选择与换算都在 core.resolve_lambda 里，这里只负责把过程讲给用户听。
@@ -465,9 +527,13 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             report('对照 DEM 平滑系数为 0，忽略输出路径。')
         contours_arg = (coords_list, np.asarray(z_list), cw) if coords_list else None
         cancel = feedback.isCanceled if feedback is not None else None
-        if lam_in <= 0 and len(px) >= 10:
-            if lam_method == 'cv':
+        can_calibrate = len(px) >= 10 or contours_arg is not None
+        if lam_in <= 0 and can_calibrate:
+            if lam_method == 'cv' and len(px) >= 10:
                 report(f'开始用交叉验证选择 λ（空间分块 {cv_k} 折，在抽稀格网上试算）…')
+            elif lam_method == 'cv':
+                report('开始自动标定 λ（纯等高线输入没有可留出的点，'
+                       '交叉验证选 λ 改用残差判据）…')
             else:
                 report('开始自动标定 λ（在抽稀格网上试算，不影响最终精度）…')
         # 交叉验证法顺便评估残差判据会选的那个 λ，给用户一个对照
@@ -486,6 +552,9 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
         if lam_in <= 0:
             if auto_info is not None and auto_info.get('status') == 'insufficient':
                 report(f'点数不足 10，无法自动标定 λ，改用默认 {lam:g}。')
+            elif auto_info is not None and auto_info.get('status') == 'fallback':
+                report(f'自动标定 λ 不可用（{auto_info.get("reason", "原因未知")}），'
+                       f'改用默认 {lam:g}。')
             elif auto_info is not None and auto_info.get('selected_by') == 'cv':
                 self._report_lambda_cv(auto_info, lam, g, report, feedback)
             elif auto_info is not None:
@@ -520,24 +589,28 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
 
         # 重复点 / 冲突高程检查：同一位置两个不同高程，会在 DEM 上扎出尖刺，
         # 转等高线就是一串小闭合圈（最常见的“等高线很碎”来源之一）。
-        try:
-            from scipy.spatial import cKDTree
-            pairs = cKDTree(np.column_stack([px, py])).query_pairs(
-                r=max(g.cell * 0.5, 1e-6), output_type='ndarray')
-            if len(pairs):
-                dz = np.abs(pz[pairs[:, 0]] - pz[pairs[:, 1]])
-                n_conflict = int((dz > 10.0).sum())
-                if n_conflict:
-                    if feedback is not None:
-                        feedback.reportError(
-                            f'发现 {n_conflict} 对相距 < {g.cell * 0.5:.1f} m 但高差 > 10 m 的点'
-                            f'（最大 {dz.max():.0f} m）。这类冲突点会在 DEM 上产生尖刺、'
-                            f'使等高线出现密集小圈，建议先清理重复点再运行。',
-                            fatalError=False)
-                report(f'近距点对 {len(pairs)} 组，其中高差 >10 m 的 {n_conflict} 组。')
-        except Exception as exc:
-            # 纯诊断步骤，失败不影响求解；但要说明跳过原因，不能静默吞掉
-            report(f'近距点检查跳过（{type(exc).__name__}: {exc}）。')
+        if px.size >= 2:
+            try:
+                from scipy.spatial import cKDTree
+                pairs = cKDTree(np.column_stack([px, py])).query_pairs(
+                    r=max(g.cell * 0.5, 1e-6), output_type='ndarray')
+                if len(pairs):
+                    dz = np.abs(pz[pairs[:, 0]] - pz[pairs[:, 1]])
+                    n_conflict = int((dz > 10.0).sum())
+                    if n_conflict:
+                        if feedback is not None:
+                            feedback.reportError(
+                                f'发现 {n_conflict} 对相距 < '
+                                f'{g.cell * 0.5:.1f} m 但高差 > 10 m 的点'
+                                f'（最大 {dz.max():.0f} m）。这类冲突点会在 '
+                                f'DEM 上产生尖刺、使等高线出现密集小圈，'
+                                f'建议先清理重复点再运行。',
+                                fatalError=False)
+                    report(f'近距点对 {len(pairs)} 组，'
+                           f'其中高差 >10 m 的 {n_conflict} 组。')
+            except Exception as exc:
+                # 纯诊断步骤，失败不影响求解；但要说明跳过原因，不能静默吞掉
+                report(f'近距点检查跳过（{type(exc).__name__}: {exc}）。')
 
         # 中格网性能预警：接近分块阈值时会走迭代法，未装 pyamg 时慢一些
         if not use_tile and g.n > 60_000:
@@ -558,13 +631,21 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             report('警告：图层是地理坐标系（单位为度），曲率项量纲会失衡，'
                    '强烈建议先转投影坐标系（如 UTM）再运行本工具。')
 
-        cons = core.points_to_constraints(g, px, py, pz, weight=1.0)
-        m_pts = cons.m          # 合并前记住点数，残差统计只算点、不算等高线
+        if px.size:
+            cons = core.points_to_constraints(g, px, py, pz, weight=1.0)
+            m_pts = cons.m      # 合并前记住点数，残差统计只算点、不算等高线
+        else:
+            cons = core.Constraints()
+            m_pts = 0
         if coords_list:
             cc = core.contours_to_constraints(
                 g, coords_list, np.asarray(z_list), weight=cw)
             cons = core.merge_constraints(cons, cc)
             report(f'约束合计 {cons.m} 行（等高线已加密采样，权重 {cw:g}）。')
+        if cons.m == 0:
+            raise QgsProcessingException(
+                '输入要素没有落在计算格网内（可能全部位于外扩范围之外），'
+                '请检查图层坐标与「边界外扩」设置。')
 
         if feedback is not None:
             feedback.setProgress(10)
@@ -638,7 +719,8 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             report(f'边界内 {n_valid} 个有效像元。')
             # 落在边界外的点仍在参与求解（它们约束的是框外区域），
             # 但如果数量多，说明边界画错了或点与边界对不上，需要提醒。
-            n_out = int(core.points_outside(mask, g, px, py).size)
+            n_out = (int(core.points_outside(mask, g, px, py).size)
+                     if px.size else 0)
             if n_out:
                 report(f'注意：{n_out} 个高程点落在边界多边形之外'
                        f'（占 {n_out / len(px):.0%}），这些点只影响框外区域。')
@@ -650,9 +732,19 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
             z2d, mask, mode=mode, shallow_depth=shallow)
         report(f'洼地：处理前 {pits0} 个 -> 处理后 {pits1} 个（模式：{sink_mode}）。')
 
-        # 点位回代残差（标定 λ 的依据）
+        # 回代残差（标定 λ 的依据）。纯等高线时统计的是沿线加密采样点，
+        # 不是高程点，措辞必须区分，否则日志会误导。
         _, rms = core.residual_rms(cons, z, n_points=m_pts)
-        if auto_info is not None and auto_info.get('selected_by') == 'residual':
+        if m_pts == 0:
+            if auto_info is not None and auto_info.get('selected_by') == 'residual':
+                dev = (rms - auto_info['target']) / max(auto_info['target'], 1e-9)
+                report(f'等高线回代残差 RMS = {rms:.2f} m'
+                       f'（自动标定目标 {auto_info["target"]:.2f} m，'
+                       f'偏差 {dev:+.0%}）。')
+            else:
+                report(f'等高线回代残差 RMS = {rms:.2f} m'
+                       f'（纯等高线输入，按沿线加密采样点统计）。')
+        elif auto_info is not None and auto_info.get('selected_by') == 'residual':
             dev = (rms - auto_info['target']) / max(auto_info['target'], 1e-9)
             note = ('；含等高线时该判据只作参考，等高线会分摊拟合误差'
                     if cons.m > m_pts else '')
@@ -734,8 +826,12 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
                     report(f'对照 DEM 洼地：处理前 {dp0} 个 -> '
                            f'处理后 {dp1} 个。')
                     _, rms_d = core.residual_rms(cons, zd, n_points=m_pts)
-                    report(f'对照 DEM 点位回代残差 RMS = {rms_d:.2f} m'
-                           f'（主 DEM {rms:.2f} m；越小越贴近测点）。')
+                    if m_pts:
+                        report(f'对照 DEM 点位回代残差 RMS = {rms_d:.2f} m'
+                               f'（主 DEM {rms:.2f} m；越小越贴近测点）。')
+                    else:
+                        report(f'对照 DEM 等高线回代残差 RMS = {rms_d:.2f} m'
+                               f'（主 DEM {rms:.2f} m；越小越贴近等高线）。')
                     diff = zd2d[mask] - z2d[mask]
                     if diff.size:
                         report(f'对照 DEM 与成品差异：平均 |Δz| = '
@@ -748,6 +844,10 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
         cv_dest_req = self.parameterAsOutputLayer(parameters, self.CV_OUTPUT, context)
         cv_wanted = (bool(self.parameterAsBoolean(parameters, self.CV_RUN, context))
                      or bool(cv_dest_req))
+        if cv_wanted and not px.size:
+            report('交叉验证跳过：纯等高线输入没有可留出的高程点，'
+                   '无法用留出法估计精度。')
+            cv_wanted = False
         cv = cv_dest = None
         if cv_wanted:
             report('交叉验证：按空间块轮流留出高程点、只用其余点求解，'
@@ -905,10 +1005,16 @@ class TopoToRasterAlgorithm(QgsProcessingAlgorithm):
     @staticmethod
     def _report_lambda_residual(info, lam, g, report, feedback) -> None:
         """残差判据标定 λ 的日志（原文案保持不变，老用户靠这些行找数字）。"""
-        report(f'  点距 {info["spacing"]:.0f} m，该尺度上的地形起伏 '
-               f'{info["relief"]:.1f} m，'
-               f'目标点位残差 {info["target"]:.2f} m'
-               f'（起伏的 {core.AUTO_TARGET_RATIO:.0%}）。')
+        if info.get('basis') == 'contours':
+            report(f'  等高线间距约 {info["spacing"]:.0f} m，等高距 '
+                   f'{info["relief"]:.1f} m，'
+                   f'目标沿线残差 {info["target"]:.2f} m'
+                   f'（等高距的 {core.AUTO_TARGET_RATIO:.0%}）。')
+        else:
+            report(f'  点距 {info["spacing"]:.0f} m，该尺度上的地形起伏 '
+                   f'{info["relief"]:.1f} m，'
+                   f'目标点位残差 {info["target"]:.2f} m'
+                   f'（起伏的 {core.AUTO_TARGET_RATIO:.0%}）。')
         trials = '  '.join(f'{lam_i:.3g}:{res_i:.2f}'
                            for lam_i, res_i in sorted(info['path']))
         report(f'  试算结果（λ:残差m）{trials}')

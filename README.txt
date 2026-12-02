@@ -6,7 +6,7 @@
 
 工具
 ----
-  地形转栅格 / Topo to Raster   —— 点+等高线 → 连续 DEM（ANUDEM 内核）
+  地形转栅格 / Topo to Raster   —— 点或等高线 → 连续 DEM（ANUDEM 内核）
   算法 ID：topo_tools:topo_to_raster
 
 安装
@@ -31,8 +31,9 @@ ILU 预条件共轭梯度，不影响结果）。
   python test/test_core_mask.py        # 掩膜
   python test/test_core_tiling.py      # 分块阈值
   python test/test_core_contours.py    # 等高线权重
-  python test/test_core_autocell.py    # 自动像元
+  python test/test_core_autocell.py    # 自动像元（含等高线间距）
   python test/test_toolbox_metadata.py # 文案与注册表一致性
+  # 端到端（需 pytest-qgis）：test_contours_only_algorithm.py 纯等高线出图
 
 加新工具：在 toolbox.py 的 TOOLS 里加一条 → 在 provider 的 _ALGORITHMS
 里加一行映射 → 运行 python tools/gen_metadata.py 更新 metadata 与 README。
